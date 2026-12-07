@@ -533,3 +533,36 @@ Departures (by choice, documented):
     orange, and a warning line under *First times* names the partial shots.
   - Tests: times equal the `mapTRtime` transcription on 30 random settings;
     defaults give −23.875 for shot 4. 143 tests pass.
+- **2026-12-07**, user requests:
+  1. **1D Process: Stop plotting.** Ticking too many curves could take forever.
+     - `redraw` reads and draws giving the GUI a turn every 50 ms
+       (`EVENT_INTERVAL_S`). `CurvePlot.draw` takes `keep_going`.
+     - *Stop plotting* (below the list) ends it with the curves read so far; the
+       message says how many.
+     - A tick change during the plot restarts it with the new selection (a
+       re-entrant `redraw` sets a pending flag instead of nesting).
+     - Test: `test_stop_plotting_and_new_selection`.
+  2. **1D Batch Process: figures option and parallel processing.**
+     - `BatchSettings.save_figures` (Report › *Save figures*, remembered). Off: no
+       PNGs; the report has text and tables only.
+     - `BatchSettings.workers` (Report › *Parallel processes*, default
+       `default_workers()` = CPUs − 1, at most 8; remembered).
+     - The run is planned as jobs (`plan_jobs`: one per sample-name group of each
+       serial1, in sequence order). `run_job` processes one job and is picklable.
+     - Parallel run (`_run_parallel`, `ProcessPoolExecutor`):
+       - backgrounds first, in parallel;
+       - then each sample gets `background_before(job)` = the last *successful*
+         background earlier in the sequence (same as the sequential run, including
+         a failed background), and the samples run in parallel.
+     - `_Collector` passes results on in sequence order (table, logs); the summary
+       and report keep the order.
+     - Any failure of the pool → the remaining jobs run sequentially, noted in
+       `BatchRun.note`. Stop cancels jobs not started; running ones finish.
+     - `process_serial` was removed (replaced by `run_job`).
+     - Verified:
+       - parallel results are identical to sequential (messages, backgrounds,
+         outliers, and every .avg / _bsub.dat file), also with real autorg/datgnom
+         side by side;
+       - timing: 22 serials 30 s → 7 s with 8 processes, 2 s without figures.
+     - Tests: `TestParallel` (4), `test_parallel_run_without_figures`. 149 tests
+       pass.

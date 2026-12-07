@@ -23,10 +23,10 @@ import os
 from ..model.session import Session
 from ..viewer.qtcompat import QtCore, QtGui, QtWidgets
 from ..viewer.style import panel_width
-from ..viewer.typed_spin import TypedDoubleSpinBox
+from ..viewer.typed_spin import TypedDoubleSpinBox, TypedSpinBox
 from .atsas import PDDF_Q_MAX, check_atsas, find_atsas
 from .outliers import METHODS, OutlierParams
-from .pipeline import DEFAULT_REPORT, BatchSettings, SerialResult, run_batch
+from .pipeline import DEFAULT_REPORT, BatchSettings, SerialResult, default_workers, run_batch
 from .serials import index_folder, is_background, parse_serials
 
 MESSAGE_COLOURS = {"warn": "#c86400", "error": "#c8281e"}
@@ -34,6 +34,8 @@ COLUMNS = ["Serial", "Name", "Type", "Shots", "Outliers", "Background", "Rg (Å)
 KEY_ATSAS = "batch/atsas_bin"
 KEY_REPORT = "batch/report_name"
 KEY_SERIALS = "batch/serials"
+KEY_FIGURES = "batch/save_figures"
+KEY_WORKERS = "batch/workers"
 
 
 def is_embedded_figure(path: str) -> bool:
@@ -298,10 +300,29 @@ class BatchPanel(QtWidgets.QWidget):
                                     ".docx always works). An existing report is not overwritten: "
                                     "each run is appended to it.")
         rep.addRow("Word file", self.report_edit)
+        self.figures_check = QtWidgets.QCheckBox("Save figures (PNG; also put in the report)")
+        self.figures_check.setChecked(self._setting(KEY_FIGURES, "true").lower() != "false")
+        self.figures_check.setToolTip("Off: no averaging / subtraction / analysis figures are drawn -- "
+                                      "faster; the report then has the text and tables only")
+        rep.addRow(self.figures_check)
+        self.workers_spin = TypedSpinBox()
+        self.workers_spin.setRange(1, max(64, os.cpu_count() or 1))
+        try:
+            workers = int(self._setting(KEY_WORKERS, str(default_workers())))
+        except ValueError:
+            workers = default_workers()
+        self.workers_spin.setValue(max(1, workers))
+        self.workers_spin.setKeyboardTracking(False)
+        self.workers_spin.setToolTip(
+            f"Serials processed at the same time (this computer has {os.cpu_count()} CPUs). "
+            "1 = one after the other. With more, the backgrounds are processed first, then the "
+            "samples, each with the background measured before it.")
+        rep.addRow("Parallel processes", self.workers_spin)
         layout.addWidget(report)
 
         self.run_button = self._button("Run batch", self.start, "Process the whole sequence")
-        self.stop_button = self._button("Stop", self.stop, "Stop after the current serial")
+        self.stop_button = self._button("Stop", self.stop, "Stop after the current serial "
+                                                            "(parallel: after the serials being processed)")
         self.stop_button.setEnabled(False)
         layout.addWidget(self._row(self.run_button, self.stop_button))
         self.progress = QtWidgets.QProgressBar()
@@ -415,7 +436,8 @@ class BatchPanel(QtWidgets.QWidget):
             guinier=self.guinier_check.isChecked(), pddf=self.pddf_check.isChecked(),
             pddf_q_max=self.pddf_qmax_spin.value(),
             atsas_bin=self.atsas_edit.text().strip(),
-            report_name=self.report_edit.text().strip() or DEFAULT_REPORT)
+            report_name=self.report_edit.text().strip() or DEFAULT_REPORT,
+            save_figures=self.figures_check.isChecked(), workers=self.workers_spin.value())
 
     # -- preview ---------------------------------------------------------------------
 
@@ -482,6 +504,8 @@ class BatchPanel(QtWidgets.QWidget):
                 settings.guinier = settings.pddf = False
         self._store(KEY_SERIALS, settings.serials)
         self._store(KEY_REPORT, settings.report_name)
+        self._store(KEY_FIGURES, "true" if settings.save_figures else "false")
+        self._store(KEY_WORKERS, settings.workers)
         if settings.atsas_bin:
             self._store(KEY_ATSAS, settings.atsas_bin)
         self.results = []
@@ -504,7 +528,8 @@ class BatchPanel(QtWidgets.QWidget):
     def stop(self) -> None:
         if self.worker is not None:
             self.worker.stop()
-            self.progress_label.setText("Stopping after the current serial…")
+            self.progress_label.setText("Stopping after the current serial…" if self.worker.settings.workers <= 1
+                                        else "Stopping after the serials being processed…")
 
     def wait(self, msecs: int = 600000) -> bool:
         """Block until the worker ends (tests); events are then delivered."""
@@ -516,6 +541,7 @@ class BatchPanel(QtWidgets.QWidget):
         return done
 
     def _on_progress(self, done: int, total: int, text: str) -> None:
+        self.progress.setRange(0, max(total, 1))
         self.progress.setValue(done)
         self.progress_label.setText(text)
 
@@ -547,7 +573,10 @@ class BatchPanel(QtWidgets.QWidget):
 
     def _on_run_done(self, batch) -> None:
         self.last_run = batch
-        lines = [("ok", f"{len(batch.results)} serial(s) processed" + (" (stopped)" if batch.stopped else ""))]
+        lines = [("ok", f"{len(batch.results)} serial(s) processed" + (" (stopped)" if batch.stopped else "")
+                  + (f" -- {batch.note}" if batch.note else ""))]
+        if "failed" in batch.note:
+            lines[0] = ("warn", lines[0][1])
         if batch.report_path:
             note = batch.report_note
             trouble = "could not" in note or "not available" in note
@@ -590,8 +619,11 @@ class BatchPanel(QtWidgets.QWidget):
         self._show_figure()
 
     def _show_figure(self, _index: int = 0) -> None:
+        no_figures = self.last_run is not None and not self.last_run.settings.save_figures \
+            or self.worker is not None and not self.worker.settings.save_figures
         self.figure_label.show_file(self.figure_box.currentData() or "",
-                                    "No figure for this row." if self.results else "")
+                                    ("Figures were not saved (Report › Save figures)." if no_figures
+                                     else "No figure for this row.") if self.results else "")
 
     def show_figure_window(self) -> None:
         row = self.table.currentRow()

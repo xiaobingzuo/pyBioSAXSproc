@@ -19,6 +19,23 @@ Figures are PNGs in the Processed folder; ``Auto_Avg.log`` and
 ``Auto_result.log`` are appended to (as in MATLAB); a summary table is written
 to ``<report>_summary.csv`` and the report to a Word file (:mod:`.report`).
 
+**Parallel processing** (``workers`` > 1; user request 2026-12-07).  A sample
+needs the background measured before it, so the run has two phases:
+
+1. the backgrounds (names with "buf"/"bkg") are processed in parallel;
+2. each sample gets the latest background *before it in the sequence whose
+   averaging succeeded* -- exactly the one the sequential run would use (a
+   failed background leaves the previous one in force) -- and the samples are
+   processed in parallel.
+
+The work runs in separate processes (autorg/datgnom, figures and the outlier
+tests all run side by side).  Results, logs, the summary and the report keep
+the order of the sequence.  If worker processes cannot be started, the rest
+of the run is done sequentially.  ``workers`` = 1 is the sequential run.
+
+``save_figures`` = False skips the PNG figures (faster); the report then has
+the text only.
+
 Qt-free: the tab runs :func:`run_batch` in a worker thread and passes
 callbacks for progress, messages and each finished serial.
 """
@@ -60,6 +77,8 @@ class BatchSettings:
     report_name: str = DEFAULT_REPORT
     alpha: float = 1.0
     beta: float = 0.0
+    save_figures: bool = True           # PNG figures (and so the report's figures)
+    workers: int = 1                    # > 1: parallel processes (backgrounds first, then samples)
 
     @classmethod
     def defaults(cls, root: str, serials: str = "") -> "BatchSettings":
@@ -117,6 +136,7 @@ class BatchRun:
     report_note: str = ""             # created / appended / why it went to another file
     summary_path: str = ""
     stopped: bool = False
+    note: str = ""                    # how the run was done (sequential / parallel)
 
 
 @dataclass
@@ -183,25 +203,6 @@ def _subtract(detector: DetectorResult, background: Curve, background_path: str,
     detector.bsub, detector.bsub_path = bsub, path
 
 
-def process_serial(serial1: int, saxs_index: dict, waxs_index: dict, settings: BatchSettings,
-                   background: _Background | None) -> tuple[list[SerialResult], _Background | None]:
-    """All groups of one serial1 (normally one); returns the background now in force."""
-    groups = saxs_index.get(serial1, [])
-    if not groups:
-        failed = SerialResult(serial1, name=f"serial {serial1}")
-        failed.say("error", f"serial {serial1}: no SAXS files in {settings.saxs_dir}")
-        return [failed], background
-    results = []
-    for group in groups:
-        result = SerialResult(serial1, name=group.name)
-        results.append(result)
-        if len(groups) > 1:
-            result.say("warn", f"serial {serial1} is used by {len(groups)} sample names; "
-                               "each is processed separately")
-        background = _process_group(group, waxs_index, settings, background, result)
-    return results, background
-
-
 def _process_group(group: SerialGroup, waxs_index: dict, settings: BatchSettings,
                    background: _Background | None, result: SerialResult) -> _Background | None:
     processed = settings.processed_dir
@@ -220,11 +221,12 @@ def _process_group(group: SerialGroup, waxs_index: dict, settings: BatchSettings
     good = outlier_result.good(len(curves))
     if settings.check_damage and len(curves) >= 3:
         result.damage = damage_trend(curves, serial2, good, params.q1)
-    result.figures.append(("Averaging: all shots (severe outliers red, minor orange), good shots with "
-                           "the average" + (", I(low q) against serial2" if result.damage else ""),
-                           figures.averaging_figure(os.path.join(processed, group.name + "_avg.png"),
-                                                    group.name, curves, serial2, bad, saxs.average,
-                                                    result.damage, outlier_result.severe)))
+    if settings.save_figures:
+        result.figures.append(("Averaging: all shots (severe outliers red, minor orange), good shots with "
+                               "the average" + (", I(low q) against serial2" if result.damage else ""),
+                               figures.averaging_figure(os.path.join(processed, group.name + "_avg.png"),
+                                                        group.name, curves, serial2, bad, saxs.average,
+                                                        result.damage, outlier_result.severe)))
     fraction = len(bad) / len(curves)
     level = "warn" if fraction > 1 / 3 else "ok"
     result.say(level, f"{group.name}: {len(curves)} shots, {len(bad)} outlier(s)"
@@ -255,9 +257,10 @@ def _process_group(group: SerialGroup, waxs_index: dict, settings: BatchSettings
                     wsevere = [i for i, s in enumerate(wserial2) if s in rejected_severe]
                     wdescribe = "the SAXS outliers (same exposures)"
                 result.waxs = _average(wgroup, wcurves, wserial2, wbad, processed, wdescribe, result, wsevere)
-                result.figures.append(("WAXS averaging", figures.averaging_figure(
-                    os.path.join(processed, wgroup.name + "_avg.png"), wgroup.name, wcurves, wserial2,
-                    wbad, result.waxs.average, None, wsevere)))
+                if settings.save_figures:
+                    result.figures.append(("WAXS averaging", figures.averaging_figure(
+                        os.path.join(processed, wgroup.name + "_avg.png"), wgroup.name, wcurves, wserial2,
+                        wbad, result.waxs.average, None, wsevere)))
     if saxs.average is None:
         return background
 
@@ -285,7 +288,7 @@ def _process_group(group: SerialGroup, waxs_index: dict, settings: BatchSettings
             _subtract(waxs, background.waxs, background.waxs_path, settings, result)
             if waxs.bsub is not None:
                 pairs.append((f"{waxs.group.name} (WAXS)", waxs.average, background.waxs, waxs.bsub))
-    if pairs:
+    if pairs and settings.save_figures:
         result.figures.append((f"Background subtraction (background {background.name}, "
                                f"α = {settings.alpha:g})",
                                figures.subtraction_figure(os.path.join(processed, group.name + "_bsub.png"),
@@ -311,7 +314,7 @@ def _process_group(group: SerialGroup, waxs_index: dict, settings: BatchSettings
             result.say("ok", f"{group.name}: {result.gnom.summary()}")
         except AtsasError as exc:
             result.say("error", f"{group.name}: P(r) failed -- {exc}")
-    if result.guinier is not None or result.gnom is not None:
+    if (result.guinier is not None or result.gnom is not None) and settings.save_figures:
         result.figures.append(("Guinier analysis and P(r)", figures.analysis_figure(
             os.path.join(processed, group.name + "_analysis.png"), group.name, saxs.bsub,
             result.guinier, result.gnom)))
@@ -319,6 +322,149 @@ def _process_group(group: SerialGroup, waxs_index: dict, settings: BatchSettings
 
 
 # -- the run ---------------------------------------------------------------------
+
+
+@dataclass
+class Job:
+    """One sample-name group of one serial1, at position ``index`` of the run."""
+    index: int
+    serial1: int
+    group: SerialGroup | None          # None: no SAXS files for this serial1
+    shared: int = 1                    # sample names sharing this serial1
+
+    @property
+    def is_background(self) -> bool:
+        return self.group is not None and is_background(self.group.name)
+
+
+def plan_jobs(order: list[int], saxs_index: dict) -> list[Job]:
+    """The groups to process, in the order of the sequence."""
+    jobs: list[Job] = []
+    for serial1 in order:
+        groups = saxs_index.get(serial1, [])
+        if not groups:
+            jobs.append(Job(len(jobs), serial1, None))
+        for group in groups:
+            jobs.append(Job(len(jobs), serial1, group, len(groups)))
+    return jobs
+
+
+def run_job(job: Job, waxs_groups: list, settings: BatchSettings,
+            background: _Background | None) -> tuple[SerialResult, _Background | None]:
+    """Process one job (also in a worker process); returns its result and,
+    for a background whose averaging worked, the new background."""
+    if job.group is None:
+        failed = SerialResult(job.serial1, name=f"serial {job.serial1}")
+        failed.say("error", f"serial {job.serial1}: no SAXS files in {settings.saxs_dir}")
+        return failed, None
+    result = SerialResult(job.serial1, name=job.group.name)
+    if job.shared > 1:
+        result.say("warn", f"serial {job.serial1} is used by {job.shared} sample names; "
+                           "each is processed separately")
+    try:
+        new = _process_group(job.group, {job.serial1: waxs_groups}, settings, background, result)
+    except Exception as exc:          # one bad serial must not end the batch
+        result.say("error", f"{job.group.name}: {type(exc).__name__}: {exc}")
+        return result, None
+    return result, (new if job.is_background and result.role == "background" else None)
+
+
+def default_workers() -> int:
+    """A sensible number of parallel processes: the CPUs less one, at most 8."""
+    return max(1, min(8, (os.cpu_count() or 2) - 1))
+
+
+class _Collector:
+    """Holds the finished jobs and passes them on in the order of the sequence."""
+
+    def __init__(self, run: BatchRun, jobs: list[Job], on_result, on_progress) -> None:
+        self.run, self.jobs = run, jobs
+        self.on_result, self.on_progress = on_result, on_progress
+        self.results: dict[int, SerialResult] = {}
+        self.backgrounds: dict[int, _Background] = {}
+        self.released = 0
+
+    def add(self, job: Job, result: SerialResult, background: _Background | None) -> None:
+        self.results[job.index] = result
+        if background is not None:
+            self.backgrounds[job.index] = background
+        if self.on_progress:
+            self.on_progress(len(self.results), len(self.jobs), f"{result.name} done")
+        self.release()
+
+    def release(self, everything: bool = False) -> None:
+        """Pass on the results whose predecessors are all done (all of them at the end)."""
+        indices = sorted(i for i in self.results if i >= self.released) if everything else None
+        while True:
+            if everything:
+                if not indices:
+                    break
+                index = indices.pop(0)
+            else:
+                index = self.released
+                if index not in self.results:
+                    break
+            result = self.results[index]
+            self.run.results.append(result)
+            _append_logs(self.run.settings, result, self.run.started)
+            if self.on_result:
+                self.on_result(result)
+            self.released = index + 1
+
+    def background_before(self, job: Job) -> _Background | None:
+        """The background in force for ``job``: the last successful one before it."""
+        current = None
+        for earlier in self.jobs[:job.index]:
+            current = self.backgrounds.get(earlier.index, current)
+        return current
+
+
+def _run_sequential(jobs: list[Job], collector: _Collector, waxs_index: dict, settings: BatchSettings,
+                    should_stop) -> None:
+    """Run the jobs not yet done, in order, carrying the background along."""
+    for job in jobs:
+        if job.index in collector.results:
+            continue
+        if should_stop and should_stop():
+            collector.run.stopped = True
+            return
+        if collector.on_progress:
+            collector.on_progress(len(collector.results), len(jobs), f"serial {job.serial1}")
+        result, background = run_job(job, waxs_index.get(job.serial1, []), settings,
+                                     collector.background_before(job))
+        collector.add(job, result, background)
+
+
+def _run_parallel(jobs: list[Job], collector: _Collector, waxs_index: dict, settings: BatchSettings,
+                  should_stop) -> None:
+    """Backgrounds in parallel, then samples in parallel (see the module notes)."""
+    from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+
+    for job in jobs:
+        if job.group is None:                       # nothing to compute
+            collector.add(job, *run_job(job, [], settings, None))
+    phases = [[j for j in jobs if j.is_background],
+              [j for j in jobs if j.group is not None and not j.is_background]]
+    with ProcessPoolExecutor(max_workers=settings.workers) as executor:
+        for phase in phases:
+            pending = {executor.submit(run_job, job, waxs_index.get(job.serial1, []), settings,
+                                       collector.background_before(job)): job for job in phase}
+            while pending:
+                done, _ = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+                for future in done:
+                    job = pending.pop(future)
+                    collector.add(job, *future.result())
+                if should_stop and should_stop():
+                    collector.run.stopped = True
+                    for future in pending:
+                        future.cancel()
+                    for future, job in pending.items():     # the ones already running finish
+                        if not future.cancelled():
+                            try:
+                                collector.add(job, *future.result())
+                            except Exception:               # noqa: BLE001 - a stopped run keeps what it has
+                                pass
+                    return
 
 
 def run_batch(settings: BatchSettings,
@@ -334,32 +480,34 @@ def run_batch(settings: BatchSettings,
     saxs_index = index_folder(settings.saxs_dir, "S")
     waxs_index = index_folder(settings.waxs_dir, "W") if settings.process_waxs else {}
     run = BatchRun(settings, order)
-    background = None
-    for number, serial1 in enumerate(order):
-        if should_stop and should_stop():
-            run.stopped = True
-            break
-        if on_progress:
-            on_progress(number, len(order), f"serial {serial1}")
+    jobs = plan_jobs(order, saxs_index)
+    collector = _Collector(run, jobs, on_result, on_progress)
+    n_bg = sum(1 for j in jobs if j.is_background)
+    n_sample = sum(1 for j in jobs if j.group is not None and not j.is_background)
+    workers = max(1, int(settings.workers))
+    if workers > 1 and n_bg + n_sample > 1:
+        run.note = (f"parallel, {workers} processes: {n_bg} background(s) first, then {n_sample} sample(s)")
         try:
-            results, background = process_serial(serial1, saxs_index, waxs_index, settings, background)
-        except Exception as exc:          # one bad serial must not end the batch
-            failed = SerialResult(serial1, name=f"serial {serial1}")
-            failed.say("error", f"serial {serial1}: {type(exc).__name__}: {exc}")
-            results = [failed]
-        for result in results:
-            run.results.append(result)
-            _append_logs(settings, result, run.started)
-            if on_result:
-                on_result(result)
+            _run_parallel(jobs, collector, waxs_index, settings, should_stop)
+        except Exception as exc:          # e.g. worker processes cannot start: finish sequentially
+            run.note += (f"; the parallel run failed ({type(exc).__name__}: {exc}), "
+                         "the rest was processed sequentially")
+            if not run.stopped:
+                _run_sequential(jobs, collector, waxs_index, settings, should_stop)
+    else:
+        run.note = "sequential"
+        _run_sequential(jobs, collector, waxs_index, settings, should_stop)
+    collector.release(everything=True)
+    if not settings.save_figures:
+        run.note += "; figures not saved"
     run.summary_path = write_summary(run)
     if write_report:
         from .report import write_report as make_report
         if on_progress:
-            on_progress(len(order), len(order), "writing the report")
+            on_progress(len(jobs), len(jobs), "writing the report")
         run.report_path = make_report(run)
     if on_progress:
-        on_progress(len(order), len(order), "done")
+        on_progress(len(jobs), len(jobs), "done")
     return run
 
 

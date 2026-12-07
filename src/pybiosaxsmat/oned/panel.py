@@ -23,6 +23,7 @@ All maths is in :mod:`pybiosaxsmat.oned.curves` / ``.merge`` / ``.logfile``.
 from __future__ import annotations
 
 import os
+import time
 
 import numpy as np
 
@@ -55,6 +56,10 @@ PLOT_STYLES = ("logxy", "logx", "logy", "linear")
 #: Selected rows in a darker grey than the platform's faint default.
 SELECTION_STYLE = ("QListWidget::item:selected { background: #505050; color: white; }"
                    "QListWidget::item:selected:!active { background: #505050; color: white; }")
+
+
+#: Seconds between GUI updates while many curves are read and drawn.
+EVENT_INTERVAL_S = 0.05
 
 
 def pair_saxs_waxs(labels: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
@@ -162,7 +167,7 @@ class CurvePlot(QtWidgets.QWidget):
             self.curve_picked.emit(label)
 
     def draw(self, items, style: str, error_bars: bool, legend: bool,
-             q_lines: tuple[float, float] | None, highlight: str = "") -> None:
+             q_lines: tuple[float, float] | None, highlight: str = "", keep_going=None) -> int:
         """``items`` = (label, Curve, colour, kind) with kind shot/avg/merged/extra.
 
         A zoomed-in view survives the redraw (checking a merge means looking at
@@ -170,6 +175,10 @@ class CurvePlot(QtWidgets.QWidget):
         complaint).  Only a change of plot style -- where old limits may be
         meaningless, e.g. negative on a log axis -- or the toolbar's Home
         brings back the full view.
+
+        ``keep_going(done, total)`` is asked before each curve; when it says
+        no, the curves drawn so far are finished off and shown.  Returns the
+        number of curves drawn.
         """
         ax = self.axes
         kept_view = None
@@ -186,7 +195,9 @@ class CurvePlot(QtWidgets.QWidget):
         widths = {"shot": 1.0, "avg": 2.4, "merged": 2.6, "merged_shot": 2.2, "extra": 1.4,
                   "sample": 1.2, "background": 1.2, "subtracted": 2.4, "scaled_bg": 1.8}
         linestyles = {"extra": "--", "background": "--", "scaled_bg": ":"}
-        for label, curve, colour, kind in items:
+        for number, (label, curve, colour, kind) in enumerate(items):
+            if keep_going is not None and not keep_going(number, len(items)):
+                break
             width = widths[kind] + (1.5 if label == highlight else 0.0)
             linestyle = linestyles.get(kind, "-")
             if kind == "merged":
@@ -245,6 +256,7 @@ class CurvePlot(QtWidgets.QWidget):
             self.legend.set_in_layout(False)
             self.legend.set_draggable(True)
         self.canvas.draw_idle()
+        return len(self.lines)
 
     def set_q_lines(self, q1: float, q2: float, visible: bool) -> None:
         """Move or show/hide the q1/q2 lines without touching the view."""
@@ -275,6 +287,13 @@ class OneDPanel(QtWidgets.QWidget):
         self._picked = ""
         self._updating = False
         self._last_merge_error = ""
+        # Plotting many curves can take long: it gives the GUI a turn every
+        # EVENT_INTERVAL_S, so Stop and new selections are seen meanwhile.
+        self._busy = False
+        self._stop_requested = False
+        self._redraw_pending = False
+        self._last_events = 0.0
+        self.plot_stopped = False
 
         self.plot = CurvePlot()
         self.plot.curve_picked.connect(self._on_curve_picked)
@@ -363,8 +382,17 @@ class OneDPanel(QtWidgets.QWidget):
             "Remove the curve last clicked in the plot (an outlier) from the plot and the average")
         self._untick_button.setEnabled(False)
         layout.addWidget(self._untick_button)
+        self.stop_button = self._button(
+            "Stop plotting", self.stop_plotting,
+            "Stop reading and drawing the ticked curves (when too many are ticked); "
+            "the curves read so far are shown and the selection can be changed")
+        self.stop_button.setEnabled(False)
+        layout.addWidget(self.stop_button)
         self._count_label = QtWidgets.QLabel("")
         layout.addWidget(self._count_label)
+        self._progress_label = QtWidgets.QLabel("")
+        self._progress_label.setWordWrap(True)
+        layout.addWidget(self._progress_label)
         return panel
 
     def _build_controls(self) -> QtWidgets.QWidget:
@@ -651,8 +679,47 @@ class OneDPanel(QtWidgets.QWidget):
 
     # -- plotting ------------------------------------------------------------
 
+    def stop_plotting(self) -> None:
+        """Stop the plotting in progress (the curves read so far are shown)."""
+        if self._busy:
+            self._stop_requested = True
+
+    def _keep_going(self, done: int, total: int, what: str) -> bool:
+        """Let the GUI run now and then; False when Stop was pressed or the
+        selection changed (then the plot starts again)."""
+        now = time.monotonic()
+        if now - self._last_events >= EVENT_INTERVAL_S:
+            self._last_events = now
+            self._progress_label.setText(f"{what} {done} of {total}… (Stop plotting to interrupt)")
+            QtWidgets.QApplication.processEvents()
+        return not (self._stop_requested or self._redraw_pending)
+
     def redraw(self) -> None:
+        """Plot the ticked curves.  While it runs, a new selection restarts it
+        and *Stop plotting* ends it with the curves read so far."""
+        if self._busy:                     # called again from the event loop: start over afterwards
+            self._redraw_pending = True
+            return
+        self._busy = True
+        self.stop_button.setEnabled(True)
+        self._last_events = time.monotonic()
+        try:
+            while True:
+                self._redraw_pending = False
+                self._stop_requested = False
+                self._redraw_once()
+                if not self._redraw_pending:
+                    break
+        finally:
+            self._busy = False
+            self._stop_requested = False
+            self.stop_button.setEnabled(False)
+
+    def _redraw_once(self) -> None:
         items = []
+        self.plot_stopped = False
+        wanted = sum(len(stems) for stems in self.checked_shots().values()) if self.folders else 0
+        read = 0
         self.plotted = {}
         colours = [f"C{i % 10}" for i in range(10)]
         missing = []
@@ -662,8 +729,16 @@ class OneDPanel(QtWidgets.QWidget):
             # takes the colour of its first shot.
             shot_number = 0
             for key, stems in self.checked_shots().items():
+                if self.plot_stopped:
+                    break
                 colour = colours[shot_number % 10]
                 for stem in stems:
+                    if not self._keep_going(read, wanted, "Reading"):
+                        if self._redraw_pending:
+                            return
+                        self.plot_stopped = True
+                        break
+                    read += 1
                     shot_colour = colours[shot_number % 10]
                     shot_number += 1
                     if self._show_saxs.isChecked():
@@ -692,8 +767,20 @@ class OneDPanel(QtWidgets.QWidget):
         self.plotted = {label: curve for label, curve, _c, _k in items}
         q_lines = ((self._q1_spin.value(), self._q2_spin.value())
                    if self._show_q_check.isChecked() else None)
-        self.plot.draw(items, self._style_box.currentText(), self._error_check.isChecked(),
-                       self._legend_check.isChecked(), q_lines, self._picked)
+        drawn = self.plot.draw(items, self._style_box.currentText(), self._error_check.isChecked(),
+                               self._legend_check.isChecked(), q_lines, self._picked,
+                               keep_going=lambda done, total: self._keep_going(done, total, "Drawing"))
+        if self._redraw_pending:
+            return
+        if self._stop_requested or self.plot_stopped:
+            self.plot_stopped = True
+            self.plotted = {label: curve for label, curve, _c, _k in items if label in self.plot.lines}
+            message = (f"Stopped: {drawn} curve(s) plotted, from {read} of {wanted} ticked shot(s). "
+                       "Change the selection to plot again.")
+            self._progress_label.setText(message)
+            self.status_message.emit(message)
+            return
+        self._progress_label.setText("")
         if missing:
             self.status_message.emit(f"{len(missing)} ticked shot(s) have no 1-D file, e.g. "
                                      f"{self.folders.saxs_file(missing[0])}")

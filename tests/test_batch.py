@@ -361,3 +361,82 @@ class TestWithAtsas(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestParallel(unittest.TestCase):
+    """Parallel runs (backgrounds first, then samples) give exactly the sequential results."""
+    SERIES = {1: ("buf1", 0.0, ""), 2: ("lysA", 1.0, "outlier"), 3: ("lysB", 2.0, ""),
+              4: ("bkg2", 0.0, ""), 5: ("bsaC", 1.5, ""), 6: ("bkg3", 0.0, ""), 7: ("prot", 1.0, "")}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = make_series(tempfile.mkdtemp(), cls.SERIES)
+        # bkg2's SAXS files are unreadable: its averaging fails, so buf1 stays in force for bsaC
+        saxs = os.path.join(cls.root, "SAXS", "Averaged")
+        for name in os.listdir(saxs):
+            if name.startswith("Sbkg2_"):
+                with open(os.path.join(saxs, name), "w") as handle:
+                    handle.write("not data\n")
+
+    def settings(self, workers, **kw):
+        settings = BatchSettings.defaults(self.root, "1-7, 99")
+        settings.guinier = settings.pddf = False
+        settings.processed_dir = tempfile.mkdtemp()
+        settings.workers = workers
+        for key, value in kw.items():
+            setattr(settings, key, value)
+        return settings
+
+    @staticmethod
+    def contents(folder):
+        out = {}
+        for name in sorted(os.listdir(folder)):
+            if name.endswith((".avg", ".dat")):
+                with open(os.path.join(folder, name), encoding="utf-8") as handle:
+                    out[name] = [line for line in handle if "Date & Time" not in line and "Created" not in line
+                                 and "Sample file" not in line and "Background file" not in line]
+        return out
+
+    def test_parallel_equals_sequential(self):
+        sequential = run_batch(self.settings(1), write_report=False)
+        seen = []
+        parallel = run_batch(self.settings(3), on_result=lambda r: seen.append(r.serial1), write_report=False)
+        self.assertEqual(sequential.note, "sequential")
+        self.assertIn("parallel, 3 processes: 3 background(s) first, then 4 sample(s)", parallel.note)
+        key = [(r.serial1, r.name, r.role, r.background, r.saxs.outliers if r.saxs else None, r.messages)
+               for r in sequential.results]
+        self.assertEqual([(r.serial1, r.name, r.role, r.background, r.saxs.outliers if r.saxs else None,
+                           r.messages) for r in parallel.results], key)
+        self.assertEqual(seen, [1, 2, 3, 4, 5, 6, 7, 99])            # passed on in sequence order
+        backgrounds = {r.serial1: r.background for r in parallel.results}
+        self.assertEqual(backgrounds[5], "Sbuf1_00001")              # bkg2 failed: buf1 still in force
+        self.assertEqual(backgrounds[7], "Sbkg3_00006")
+        self.assertEqual(self.contents(parallel.settings.processed_dir),
+                         self.contents(sequential.settings.processed_dir))
+        with open(os.path.join(parallel.settings.processed_dir, "Auto_result.log"), encoding="utf-8") as handle:
+            log = handle.read()
+        self.assertLess(log.index("SlysA_00002"), log.index("Sprot_00007"))   # logs in sequence order
+
+    def test_no_figures(self):
+        run = run_batch(self.settings(2, save_figures=False, serials="1-3"), write_report=False)
+        self.assertTrue(all(not r.figures for r in run.results))
+        self.assertFalse([n for n in os.listdir(run.settings.processed_dir) if n.endswith(".png")])
+        self.assertIn("figures not saved", run.note)
+        self.assertIsNotNone(run.results[1].saxs.bsub)
+
+    def test_stop_in_parallel(self):
+        run = run_batch(self.settings(2), should_stop=lambda: True, write_report=False)
+        self.assertTrue(run.stopped)
+        self.assertLess(len(run.results), 8)
+
+    @unittest.skipUnless(ATSAS, "ATSAS not installed")
+    def test_parallel_atsas(self):
+        """autorg / datgnom running side by side do not get in each other's way."""
+        values = []
+        for workers in (1, 3):
+            settings = self.settings(workers, guinier=True, pddf=True, atsas_bin=ATSAS, process_waxs=False)
+            run = run_batch(settings, write_report=False)
+            values.append([(r.name, round(r.guinier.rg, 4), round(r.gnom.dmax, 3))
+                           for r in run.results if r.guinier is not None])
+        self.assertEqual(len(values[0]), 4)
+        self.assertEqual(values[1], values[0])

@@ -30,7 +30,7 @@ bioSAXSmat2's SEC and TRSAXS tabs (`../bioSAXSmat2.txt`, the text of `bioSAXSmat
 ## Current status
 
 Five tabs work: **1D Process**, **Background Subtraction**, **1D Batch Process**,
-**SEC-SAXS** and **TR-SAXS**. 143 tests pass, including offscreen tests that drive the real
+**SEC-SAXS** and **TR-SAXS**. 149 tests pass, including offscreen tests that drive the real
 widgets and a real ATSAS run (skipped where ATSAS is not installed). The batch tab
 was tested on real 12-ID-B data (Zuo_July8_Bio serials 24–32) in pySAXSproc before
 the split; the SEC-SAXS tab on Zuo_Sep22_2026 serial 95 (690 frames), where its
@@ -73,7 +73,7 @@ pyBioSAXSmat/
 │   │   ├── figures.py    ← Qt-free: the Shot check figure (screen and PNG)
 │   │   └── panel.py      ← the TR-SAXS tab
 │   └── viewer/           ← Qt helpers only (qtcompat, typed_spin); name kept from pySAXSproc
-├── tests/                ← 143 tests; python -I -m unittest discover -s tests
+├── tests/                ← 149 tests; python -I -m unittest discover -s tests
 ├── testdata/             ← GNOM output fixture
 └── tools/diagnose_qt.py  ← when PyQt6 fails to load
 ```
@@ -162,7 +162,11 @@ can be changed:
 - merged curves: `SWAXS/Merged`.
 
 **3. Plot and remove outliers.** Tick shots (or a whole measurement) to plot them.
-Each shot gets its own colour, shared by its SAXS and WAXS curves. *Style* sets the
+Each shot gets its own colour, shared by its SAXS and WAXS curves.
+
+Ticking very many curves can take a long time to read and draw. Meanwhile:
+- **Stop plotting** (bottom of the list) ends it, showing the curves read so far;
+- changing the ticks starts the plot again with the new selection. *Style* sets the
 axes: logxy, logx, logy or linear. To remove an outlier:
 - **left-click its curve** in the plot; the shot is named and selected in the list,
   then press **Untick picked**;
@@ -279,8 +283,36 @@ and `W…` (WAXS); all shots with the same serial1 are one measurement.
 3. Set the outlier options (below), tick **Guinier** and **P(r)**, check the **ATSAS bin
    folder** (found automatically if possible; **Test** runs autorg; the folder is
    remembered), and choose the **Word file** name (default `myReport.doc`).
+   - **Save figures** (on by default) draws the PNG figures and puts them in the
+     report. Turn it off to save time; the report then has text and tables only.
+   - **Parallel processes** (default: the number of CPUs less one, at most 8;
+     remembered) is how many serials are processed at the same time; 1 means one
+     after the other.
 4. **Run batch**. The work runs in the background and the table fills in serial by
-   serial. **Stop** ends the run after the current serial.
+   serial. **Stop** ends the run after the current serial (in parallel: after the
+   serials being processed).
+
+**Parallel processing.** Each sample needs the background measured before it, so a
+parallel run has two phases:
+
+1. all backgrounds (names with "buf" or "bkg") are processed at the same time;
+2. each sample gets the latest background before it in the sequence whose averaging
+   worked, and all samples are processed at the same time.
+
+That is the background a one-by-one run would use, including when a background fails
+(the previous one stays in force). The results, the logs, the summary and the report
+keep the order of the sequence. The work runs in separate processes, so autorg,
+datgnom, the figures and the outlier tests all run side by side. If they cannot be
+started, the rest of the run is done one by one and the Messages say so.
+
+Timing on a 24-CPU PC, 2 buffers + 20 samples with SAXS + WAXS, Guinier and P(r):
+
+| Setting | Time |
+|---|---|
+| 1 process | 30 s |
+| 4 processes | 10 s |
+| 8 processes | 7 s |
+| 8 processes, figures off | 2 s |
 
 **Figures while it runs.** Below the table, the tab shows the selected serial's averaging
 figure: all shots with the outliers marked, the good shots with the average, and

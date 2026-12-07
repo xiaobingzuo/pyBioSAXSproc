@@ -129,6 +129,45 @@ class TestOneDTab(unittest.TestCase):
         self.window.deleteLater()
         self.app.processEvents()
 
+    def _many_curves(self, n=60):
+        from oned_data import Q_SAXS, truth, _write
+
+        folder = os.path.join(self.root, "many")
+        for k in range(1, n + 1):
+            _write(os.path.join(folder, f"Smany_00001_{k:05d}.dat"), Q_SAXS, truth(Q_SAXS), 0.01 * truth(Q_SAXS))
+        self.assertTrue(self.tab.load_folder(folder))
+        return n
+
+    def test_stop_plotting_and_new_selection(self):
+        """Stop ends a long plot with what was read; a new selection restarts it."""
+        import pybiosaxsmat.oned.panel as panel_module
+        from PyQt6 import QtCore as C
+
+        n = self._many_curves()
+        saved = panel_module.EVENT_INTERVAL_S
+        panel_module.EVENT_INTERVAL_S = 0.0            # give the GUI a turn at every curve
+        try:
+            self.assertFalse(self.tab.stop_button.isEnabled())
+            C.QTimer.singleShot(0, self.tab.stop_plotting)
+            self.tab._check_all(True)
+            self.assertTrue(self.tab.plot_stopped)
+            self.assertLess(len(self.tab.plot.lines), n)
+            self.assertIn("Stopped", self.tab._progress_label.text())
+            self.assertFalse(self.tab.stop_button.isEnabled())
+            self.assertFalse(self.tab._busy)
+            # unticking while it plots: the plot starts again with the new (empty) selection
+            self.tab._check_all(False)
+            C.QTimer.singleShot(0, lambda: self.tab._check_all(False))
+            self.tab._check_all(True)
+            self.assertFalse(self.tab.plot_stopped)
+            self.assertEqual(len(self.tab.plot.lines), 0)
+            # without interruption everything is plotted
+            self.tab._check_all(True)
+            self.assertEqual(len(self.tab.plot.lines), n)
+            self.assertEqual(self.tab._progress_label.text(), "")
+        finally:
+            panel_module.EVENT_INTERVAL_S = saved
+
     def test_log_builds_the_measurement_tree_and_default_folders(self):
         self.assertTrue(self.tab.load_log(self.log))
         self.assertEqual(self.tab.tree.topLevelItemCount(), 3)
@@ -612,6 +651,7 @@ class TestBatchTab(unittest.TestCase):
         self.tab.guinier_check.setChecked(False)
         self.tab.pddf_check.setChecked(False)
         self.tab.report_edit.setText("gui.docx")
+        self.tab.figures_check.setChecked(True)          # remembered settings from another test
         self.app.processEvents()
 
     def tearDown(self):
@@ -630,6 +670,28 @@ class TestBatchTab(unittest.TestCase):
         self.assertAlmostEqual(self.tab.settings().pddf_q_max, 0.35)
         self.tab.pddf_qmax_spin.setValue(0.3)
         self.assertAlmostEqual(self.tab.settings().pddf_q_max, 0.3)
+
+    def test_parallel_run_without_figures(self):
+        from pybiosaxsmat.batch.pipeline import default_workers
+
+        self.assertGreaterEqual(default_workers(), 1)
+        self.tab.figures_check.setChecked(False)
+        self.tab.workers_spin.setValue(2)
+        settings = self.tab.settings()
+        self.assertFalse(settings.save_figures)
+        self.assertEqual(settings.workers, 2)
+        self.tab.serials_edit.setText("1-5")
+        self.assertTrue(self.tab.start())
+        self.assertTrue(self.tab.wait())
+        self.assertEqual([r.serial1 for r in self.tab.results], [1, 2, 3, 4, 5])
+        self.assertEqual(self.tab.table.rowCount(), 5)
+        text = self.tab.messages.toPlainText()
+        self.assertIn("parallel, 2 processes: 2 background(s) first, then 3 sample(s)", text)
+        self.assertIn("figures not saved", text)
+        processed = os.path.join(self.root, "Processed")
+        self.assertFalse([n for n in os.listdir(processed) if n.endswith(".png")])
+        self.tab.table.selectRow(1)
+        self.assertIn("not saved", self.tab.figure_label.text())
 
     def test_preview_lists_roles_and_backgrounds(self):
         self.tab.serials_edit.setText("2, 1-5")
