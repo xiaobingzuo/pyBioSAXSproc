@@ -182,6 +182,89 @@ class TestOneDTab(unittest.TestCase):
         self.assertTrue(first.isHidden())
         self.assertIn("1 of 3", self.tab._count_label.text())
 
+    def test_update_list_adds_shots_written_to_the_log_since(self):
+        """The Log grows during the measurements: Update list adds the new shots
+        and measurements and keeps the ticks and expanded measurements."""
+        from PyQt6 import QtCore as C
+        from oned_data import Q_SAXS, truth, _write
+
+        self.assertFalse(self.tab.update_button.isEnabled())
+        self.tab.load_log(self.log)
+        self.assertTrue(self.tab.update_button.isEnabled())
+        self.assertEqual(self.tab.update_list(), 0)
+        self.assertIn("No new measurements or shots.", self.tab.messages.toPlainText())
+        first = self.tab.tree.topLevelItem(0)
+        first.setExpanded(True)
+        first.child(0).setCheckState(0, C.Qt.CheckState.Checked)
+        self.tab.average_checked()
+        averages = dict(self.tab.averages)
+        plotted = set(self.tab.plotted)
+        # the beamline writes two more shots of the first measurement and a new one
+        new = ["Stest239_00028_00004", "Snew_00040_00001"]
+        lines = []
+        for k, stem in enumerate(new):
+            _write(os.path.join(self.root, "SAXS", "Averaged", stem + ".dat"), Q_SAXS, truth(Q_SAXS),
+                   0.01 * truth(Q_SAXS))
+            lines.append(f"#Z {stem}.tif 1.0 Tue Mar 01 11:0{k}:00 2022 extra\n")
+        with open(self.log, "a") as handle:
+            handle.writelines(lines)
+        self.assertEqual(self.tab.update_list(), 2)
+        self.assertEqual(self.tab.tree.topLevelItemCount(), 4)
+        first = self.tab.tree.topLevelItem(0)
+        self.assertEqual(first.childCount(), 4)
+        self.assertTrue(first.isExpanded())
+        self.assertEqual(first.child(0).checkState(0), C.Qt.CheckState.Checked)
+        self.assertEqual(first.child(3).checkState(0), C.Qt.CheckState.Unchecked)
+        self.assertIn("Tue Mar 01 11:00:00 2022", first.child(3).text(1))
+        self.assertEqual(self.tab.averages.keys(), averages.keys())
+        self.assertEqual(set(self.tab.plotted), plotted)
+        self.assertIn("1 new measurement(s), 2 new shot(s)", self.tab.messages.toPlainText())
+        self.assertEqual(self.tab.update_list(), 0)
+
+    def test_update_list_ticks_new_shots_of_fully_ticked_measurements_and_auto(self):
+        from PyQt6 import QtCore as C
+        from oned_data import Q_SAXS, truth, _write
+        import pybiosaxsmat.oned.panel as panel_module
+
+        self.tab.load_log(self.log)
+        self.tab._filter_edit.setText("239")
+        first = self.tab.tree.topLevelItem(0)
+        first.setCheckState(0, C.Qt.CheckState.Checked)
+        stem = "Stest239_00028_00004"
+        _write(os.path.join(self.root, "SAXS", "Averaged", stem + ".dat"), Q_SAXS, truth(Q_SAXS),
+               0.01 * truth(Q_SAXS))
+        with open(self.log, "a") as handle:
+            handle.write(f"#Z {stem}.tif 1.0 Tue Mar 01 11:00:00 2022 extra" + chr(10))
+        # auto-update: off by default; the timer does the update
+        self.assertFalse(self.tab.auto_update_check.isChecked())
+        self.assertFalse(self.tab._auto_timer.isActive())
+        self.tab.auto_update_check.setChecked(True)
+        self.assertTrue(self.tab._auto_timer.isActive())
+        self.assertEqual(self.tab._auto_timer.interval(), int(panel_module.AUTO_UPDATE_S * 1000))
+        self.tab._on_auto_timer()
+        first = self.tab.tree.topLevelItem(0)
+        self.assertEqual(first.childCount(), 4)
+        self.assertEqual(first.child(3).checkState(0), C.Qt.CheckState.Checked)
+        self.assertEqual(first.checkState(0), C.Qt.CheckState.Checked)
+        self.assertIn(stem, self.tab.plotted)
+        self.assertEqual(self.tab._filter_edit.text(), "239")
+        self.assertIn("Auto-update", self.tab.messages.toPlainText())
+        text = self.tab.messages.toPlainText()
+        self.tab._on_auto_timer()                      # nothing new: no message
+        self.assertEqual(self.tab.messages.toPlainText(), text)
+        self.tab.auto_update_check.setChecked(False)
+        self.assertFalse(self.tab._auto_timer.isActive())
+
+    def test_update_list_of_a_data_folder(self):
+        from oned_data import Q_SAXS, truth, _write
+
+        folder = os.path.join(self.root, "growing")
+        _write(os.path.join(folder, "Sa_00001_00001.dat"), Q_SAXS, truth(Q_SAXS), 0.01 * truth(Q_SAXS))
+        self.assertTrue(self.tab.load_folder(folder))
+        _write(os.path.join(folder, "Sa_00001_00002.dat"), Q_SAXS, truth(Q_SAXS), 0.01 * truth(Q_SAXS))
+        self.assertEqual(self.tab.update_list(), 1)
+        self.assertIn("2 files", self.tab._source_label.text())
+
     def test_ticking_plots_saxs_and_waxs_and_picking_removes_an_outlier(self):
         from PyQt6 import QtCore as C
 
@@ -620,10 +703,32 @@ class TestSubtractTab(unittest.TestCase):
         self.assertFalse(self.tab._show_scaled.isEnabled())
         self.assertFalse(any("×" in label for label in self.tab.plotted))
 
+    def test_slider_labels_line_up_with_the_handle(self):
+        """0.8 / 0.9 / 1.0 / 1.1 / 1.2 are centred on the handle at those values."""
+        from pybiosaxsmat.oned.subtract_panel import SLIDER_LABELS, slider_value_x
+
+        for width in (300, 520):
+            self.tab.slider.parentWidget().setFixedWidth(width)
+            self.app.processEvents()
+            scale = self.tab.slider_scale
+            self.assertEqual(scale.width(), self.tab.slider.width())
+            rects = scale.label_rects()
+            self.assertEqual([text for text, _r in rects], ["0.8", "0.9", "1.0", "1.1", "1.2"])
+            for value, (text, rect) in zip(SLIDER_LABELS, rects):
+                handle = slider_value_x(self.tab.slider, self.tab.slider_position(value))
+                self.assertGreaterEqual(rect.left(), 0)
+                self.assertLessEqual(rect.right(), scale.width() + 0.5)
+                if 0.8 < value < 1.2:            # the end labels may be pushed inside the widget
+                    self.assertAlmostEqual(rect.center().x(), handle, delta=1.0, msg=text)
+                else:
+                    self.assertTrue(rect.left() - 1 <= handle <= rect.right() + 1, text)
+            self.assertLess(rects[0][1].center().x(), rects[2][1].center().x())
+
     def test_save_with_nothing_warns_and_too_many_samples(self):
         self.assertEqual(self.tab.save_all(), [])
         self.assertIn("No row", self.tab.messages.toPlainText())
-        self.assertEqual(self.tab.load_samples(self.samples * 5), 12)
+        self.assertEqual(self.tab.table.rowCount(), 20)
+        self.assertEqual(self.tab.load_samples(self.samples * 8), 20)
         self.assertIn("not loaded", self.tab.messages.toPlainText())
         self.tab.clear_all()
         self.assertEqual(self.tab.active_rows(), [])

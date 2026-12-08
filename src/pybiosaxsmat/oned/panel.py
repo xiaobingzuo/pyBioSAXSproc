@@ -5,7 +5,9 @@ Python counterpart of SAXSLee's 1-D workflow and of SWAXSmerge:
 1. **Open Log…** reads the measurement Log file (or **Open data folder…**
    lists the ``.dat`` files of a folder when there is no Log).  Shots are
    grouped into measurements: ``S<sample>_<serial1>`` with its repeated shots
-   ``_<serial2>`` underneath.
+   ``_<serial2>`` underneath.  **Update list** reads the Log (or folder)
+   again and adds the shots written since, keeping ticks and averages
+   (*Auto-update*: every 30 s).
 2. Tick shots to plot them -- each shot in its own colour, its SAXS curve
    and WAXS twin sharing it.  **Untick a shot to remove it** (an outlier) from the
    plot and from the average -- or **right-click its curve**.  Left-clicking a
@@ -60,6 +62,9 @@ SELECTION_STYLE = ("QListWidget::item:selected { background: #505050; color: whi
 
 #: Seconds between GUI updates while many curves are read and drawn.
 EVENT_INTERVAL_S = 0.05
+
+#: Seconds between automatic list updates (Auto-update).
+AUTO_UPDATE_S = 30.0
 
 
 def pair_saxs_waxs(labels: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
@@ -276,6 +281,7 @@ class OneDPanel(QtWidgets.QWidget):
         self._session = session
         self.folders: DataFolders | None = None
         self.source = ""
+        self._reload: tuple[str, str] | None = None     # how to read the list again (Update list)
         self.measurements = []
         self.dates: dict[str, str] = {}
         self._cache: dict[str, Curve | None] = {}
@@ -312,7 +318,7 @@ class OneDPanel(QtWidgets.QWidget):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setStretchFactor(2, 0)
-        splitter.setSizes([280, 760, 320])
+        splitter.setSizes([340, 700, 320])
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(splitter)
@@ -358,6 +364,21 @@ class OneDPanel(QtWidgets.QWidget):
                          "Processed, to merge averaged SAXS and WAXS. A measurement folder "
                          "holding SAXS/Averaged works too."),
         ))
+        self.update_button = self._button(
+            "Update list", lambda: self.update_list(),
+            "Read the Log file (or the data folder) again and add the measurements and "
+            "shots written since -- ticks, averages and merges are kept; new shots of a "
+            "fully ticked measurement are ticked too")
+        self.update_button.setIcon(self.style().standardIcon(
+            QtWidgets.QStyle.StandardPixmap.SP_BrowserReload))
+        self.update_button.setEnabled(False)
+        self.auto_update_check = QtWidgets.QCheckBox(f"Auto-update ({AUTO_UPDATE_S:g} s)")
+        self.auto_update_check.setToolTip(
+            f"Update the list by itself every {AUTO_UPDATE_S:g} s while an experiment is running")
+        self._auto_timer = QtCore.QTimer(self)
+        self._auto_timer.timeout.connect(self._on_auto_timer)
+        self.auto_update_check.toggled.connect(self._set_auto_update)
+        layout.addWidget(self._row(self.update_button, self.auto_update_check))
         self._source_label = QtWidgets.QLabel("No Log file loaded.")
         self._source_label.setWordWrap(True)
         layout.addWidget(self._source_label)
@@ -529,6 +550,8 @@ class OneDPanel(QtWidgets.QWidget):
         self._set_source(os.path.dirname(os.path.abspath(path)),
                          [entry.stem for entry in entries],
                          f"Log: {path}" + (f" ({beamline})" if beamline else ""))
+        self._reload = ("log", path)
+        self.update_button.setEnabled(True)
         return True
 
     def _on_open_folder(self) -> None:
@@ -550,6 +573,8 @@ class OneDPanel(QtWidgets.QWidget):
             self.dates = {}
             self._set_source(folder, names, f"Folder: {folder} ({len(names)} files)",
                              folders=DataFolders.single_folder(folder))
+            self._reload = ("folder", folder)
+            self.update_button.setEnabled(True)
             return True
         return self._load_measurement_root(folder)
 
@@ -564,7 +589,97 @@ class OneDPanel(QtWidgets.QWidget):
             return False
         self.dates = {}
         self._set_source(root, stems, f"Folder: {root} (no Log file)")
+        self._reload = ("root", root)
+        self.update_button.setEnabled(True)
         return True
+
+    def _read_source(self) -> tuple[list[str], dict, str] | None:
+        """The stems, dates and description of the loaded source, read again."""
+        kind, path = self._reload
+        if kind == "log":
+            entries, beamline = parse_log(path)
+            return ([entry.stem for entry in entries], {entry.stem: entry.date for entry in entries},
+                    f"Log: {path}" + (f" ({beamline})" if beamline else ""))
+        if kind == "folder":
+            names = files_in_folder(path)
+            return names, {}, f"Folder: {path} ({len(names)} files)"
+        stems = stems_in_folder(self.folders.saxs) + [s for s in stems_in_folder(self.folders.pe)
+                                                      if s[:1].upper() == "P"]
+        return stems, {}, f"Folder: {path} (no Log file)"
+
+    def update_list(self, auto: bool = False) -> int:
+        """Read the Log file (or folder) again -- it keeps growing during the
+        measurements -- and add the new measurements and shots.
+
+        Kept: ticks, expanded measurements, the filter, edited folders,
+        averages, merges and the curves already read (a file that was missing
+        is tried again).  New shots of a fully ticked measurement are ticked
+        too, so its average can include them; new measurements come unticked.
+        ``auto`` (the 30 s timer): errors go to Messages instead of a dialog
+        and "nothing new" is not reported.  Returns the number of new shots."""
+        if self._reload is None:
+            return 0
+        try:
+            stems, dates, description = self._read_source()
+        except OSError as exc:
+            if auto:
+                self._report("Auto-update", [("error", f"Could not read the list again: {exc}")])
+            else:
+                QtWidgets.QMessageBox.critical(self, "Could not read the list again", str(exc))
+            return 0
+        old = self._all_stems()
+        new = [stem for stem in stems if stem not in old]
+        gone = old - set(stems)
+        if not new and not gone:
+            if not auto:
+                self._report("Update list", [("", "No new measurements or shots.")])
+                self.status_message.emit("Update list: no new measurements or shots")
+            return 0
+        ticked = {stem for shot_list in self.checked_shots(all_measurements=True).values()
+                  for stem in shot_list}
+        full = set()
+        expanded = set()
+        for index in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(index)
+            if top.checkState(0) == QtCore.Qt.CheckState.Checked:
+                full.add(top.data(0, ROLE_KEY))
+            if top.isExpanded():
+                expanded.add(top.data(0, ROLE_KEY))
+        scroll = self.tree.verticalScrollBar().value()
+        before = {m.key for m in self.measurements}
+        self.dates = dates
+        self.measurements = group_measurements(stems)
+        new_set = set(new)
+        ticked_new = {stem for m in self.measurements if m.key in full
+                      for stem in m.shots if stem in new_set}
+        self.source = description
+        self._source_label.setText(description)
+        # files missing before may exist now
+        self._cache = {path: curve for path, curve in self._cache.items() if curve is not None}
+        self._fill_tree(ticked | ticked_new, expanded)
+        self.tree.verticalScrollBar().setValue(scroll)
+        added = len({m.key for m in self.measurements} - before)
+        lines = [("ok", f"{added} new measurement(s), {len(new)} new shot(s)")]
+        if ticked_new:
+            lines.append(("", f"{len(ticked_new)} new shot(s) of fully ticked measurements were ticked"))
+        if gone:
+            lines.append(("warn", f"{len(gone)} shot(s) no longer listed"))
+        if ticked:
+            self.redraw()
+        self._report("Auto-update" if auto else "Update list", lines)
+        self.status_message.emit(f"Update list: {added} new measurement(s), {len(new)} new shot(s)")
+        return len(new)
+
+    def _set_auto_update(self, on: bool) -> None:
+        if on:
+            self._auto_timer.start(int(AUTO_UPDATE_S * 1000))
+        else:
+            self._auto_timer.stop()
+
+    def _on_auto_timer(self) -> None:
+        if self._busy or self._reload is None:      # plotting: try at the next tick
+            return
+        self.update_list(auto=True)
 
     def _set_source(self, root: str, stems: list[str], description: str,
                     folders: DataFolders | None = None) -> None:
@@ -583,7 +698,8 @@ class OneDPanel(QtWidgets.QWidget):
         shots = sum(len(m.shots) for m in self.measurements)
         self.status_message.emit(f"{len(self.measurements)} measurements, {shots} shots")
 
-    def _fill_tree(self) -> None:
+    def _fill_tree(self, ticked: set | None = None, expanded: set | None = None) -> None:
+        ticked, expanded = ticked or set(), expanded or set()
         self._updating = True
         try:
             self.tree.clear()
@@ -600,9 +716,12 @@ class OneDPanel(QtWidgets.QWidget):
                          self.dates.get(stem, "")])
                     child.setData(0, ROLE_STEM, stem)
                     child.setFlags(child.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
-                    child.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
+                    child.setCheckState(0, QtCore.Qt.CheckState.Checked if stem in ticked
+                                        else QtCore.Qt.CheckState.Unchecked)
                     top.addChild(child)
                 self.tree.addTopLevelItem(top)
+                if measurement.key in expanded:
+                    top.setExpanded(True)
         finally:
             self._updating = False
         self._apply_filter()
@@ -664,12 +783,13 @@ class OneDPanel(QtWidgets.QWidget):
                 self._cache[path] = None
         return self._cache[path]
 
-    def checked_shots(self) -> dict[str, list[str]]:
-        """Measurement key -> its ticked shot stems (visible measurements only)."""
+    def checked_shots(self, all_measurements: bool = False) -> dict[str, list[str]]:
+        """Measurement key -> its ticked shot stems (visible measurements only,
+        unless ``all_measurements``)."""
         result: dict[str, list[str]] = {}
         for index in range(self.tree.topLevelItemCount()):
             top = self.tree.topLevelItem(index)
-            if top.isHidden():
+            if top.isHidden() and not all_measurements:
                 continue
             stems = [top.child(i).data(0, ROLE_STEM) for i in range(top.childCount())
                      if top.child(i).checkState(0) == QtCore.Qt.CheckState.Checked]

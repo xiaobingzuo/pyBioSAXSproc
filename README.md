@@ -30,7 +30,7 @@ bioSAXSmat2's SEC and TRSAXS tabs (`../bioSAXSmat2.txt`, the text of `bioSAXSmat
 ## Current status
 
 Five tabs work: **1D Process**, **Background Subtraction**, **1D Batch Process**,
-**SEC-SAXS** and **TR-SAXS**. 149 tests pass, including offscreen tests that drive the real
+**SEC-SAXS** and **TR-SAXS**. 153 tests pass, including offscreen tests that drive the real
 widgets and a real ATSAS run (skipped where ATSAS is not installed). The batch tab
 was tested on real 12-ID-B data (Zuo_July8_Bio serials 24–32) in pySAXSproc before
 the split; the SEC-SAXS tab on Zuo_Sep22_2026 serial 95 (690 frames), where its
@@ -73,7 +73,7 @@ pyBioSAXSmat/
 │   │   ├── figures.py    ← Qt-free: the Shot check figure (screen and PNG)
 │   │   └── panel.py      ← the TR-SAXS tab
 │   └── viewer/           ← Qt helpers only (qtcompat, typed_spin); name kept from pySAXSproc
-├── tests/                ← 149 tests; python -I -m unittest discover -s tests
+├── tests/                ← 153 tests; python -I -m unittest discover -s tests
 ├── testdata/             ← GNOM output fixture
 └── tools/diagnose_qt.py  ← when PyQt6 fails to load
 ```
@@ -151,6 +151,18 @@ WAXS twin is the same name starting with `W`; PE-detector shots start with `P`.
   `<root>/Processed` or `<root>/SAXS/Averaged`, `<root>` is taken as the measurement
   folder. Opening a measurement folder that holds `SAXS/Averaged` (and no data files
   of its own) lists its SAXS/WAXS/PE `Averaged` files instead.
+- **Update list** (reload icon) reads the same Log file (or folder) again. During
+  the beamtime the Log keeps growing; press it to add the measurements and shots
+  written since.
+  - Kept: your ticked shots, the expanded measurements, the filter, folders you
+    edited, averages and merges, and the curves already read. Only new files are
+    read; a file that was missing before is tried again.
+  - New shots of a **fully ticked** measurement are ticked too, so its average can
+    include them. New measurements come in unticked.
+  - Messages says how many measurements and shots are new, or "No new measurements
+    or shots."
+  - **Auto-update (30 s)**, off by default, does this by itself every 30 seconds
+    while an experiment is running (it reports only when something is new).
 
 The list shows each measurement with its shots underneath, plus the date from the
 Log. The *Filter* box keeps measurements whose name contains all the words you type.
@@ -245,11 +257,12 @@ The **Background Subtraction** tab removes a background (buffer, solvent, empty 
 
 α is normally close to 1 and β close to 0 (the defaults are 1 and 0).
 
-1. **Load samples…** — choose up to 12 sample files; they fill the empty rows in order.
+1. **Load samples…** — choose up to 20 sample files; they fill the empty rows in order.
 2. **Background for all…** — one background for every row with a sample. Use
    **Sample for row…** / **Background for row…** to set a single row (select it first).
 3. Type α and β in each row. The **Adjust α** slider changes the selected row's α
-   finely between 0.8 and 1.2, and the plot follows as you drag. **Use this α and β
+   finely between 0.8 and 1.2, and the plot follows as you drag. The labels 0.8, 0.9,
+   1.0, 1.1 and 1.2 under the slider sit exactly where the handle is at that value. **Use this α and β
    for all rows** copies them to every row.
 4. The plot shows, per row in its own colour: the sample (thin solid), the background
    (dashed) and the subtracted curve (thick). Untick *Sample*, *Background* or

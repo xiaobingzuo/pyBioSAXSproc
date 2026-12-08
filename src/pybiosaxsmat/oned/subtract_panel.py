@@ -1,6 +1,6 @@
 """The Background Subtraction tab -- background subtraction of averaged 1-D data (Phase 5).
 
-Up to 12 sample/background pairs, each with its own alpha and beta::
+Up to 20 sample/background pairs, each with its own alpha and beta::
 
     I_sub = I_sample - alpha * I_background - beta
 
@@ -27,20 +27,78 @@ import os
 from dataclasses import dataclass
 
 from ..model.session import Session
-from ..viewer.qtcompat import QtCore, QtWidgets
+from ..viewer.qtcompat import QtCore, QtGui, QtWidgets
 from ..viewer.style import panel_width
 from ..viewer.typed_spin import TypedDoubleSpinBox
 from .curves import Curve, read_curve
 from .panel import PLOT_STYLES, CurvePlot
 from .subtract import bsub_path, scaled_background, subtract, write_bsub
 
-MAX_PAIRS = 12
+MAX_PAIRS = 20
 COL_USE, COL_SAMPLE, COL_BACKGROUND, COL_ALPHA, COL_BETA = range(5)
 
 #: The alpha slider: 0.8 to 1.2 in steps of 0.0001.
 SLIDER_MIN, SLIDER_MAX, SLIDER_STEP = 0.8, 1.2, 0.0001
 
+#: Labels under the slider, each centred on the handle position of its value.
+SLIDER_LABELS = (0.8, 0.9, 1.0, 1.1, 1.2)
+
 MESSAGE_COLOURS = {"warn": "#c86400", "error": "#c8281e"}
+
+#: One colour per row: rows 1-10 the matplotlib C0-C9, rows 11-20 their light partners (tab20).
+ROW_COLOURS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
+               "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
+               "#aec7e8", "#ffbb78", "#98df8a", "#ff9896", "#c5b0d5",
+               "#c49c94", "#f7b6d2", "#c7c7c7", "#dbdb8d", "#9edae5"]
+
+
+def slider_value_x(slider, position: int) -> float:
+    """x (in ``slider`` coordinates) of the handle centre at ``position``,
+    as the current style draws it."""
+    option = QtWidgets.QStyleOptionSlider()
+    slider.initStyleOption(option)
+    option.sliderPosition = option.sliderValue = position
+    handle = slider.style().subControlRect(QtWidgets.QStyle.ComplexControl.CC_Slider, option,
+                                           QtWidgets.QStyle.SubControl.SC_SliderHandle, slider)
+    return handle.x() + handle.width() / 2.0
+
+
+class SliderScale(QtWidgets.QWidget):
+    """Value labels drawn under a horizontal slider, each centred on where the
+    handle sits for that value (so they line up with the ticks and the handle
+    in any style and at any width).  Put it directly below the slider with the
+    same width and x position."""
+
+    def __init__(self, slider, values, to_position, parent=None) -> None:
+        super().__init__(parent)
+        self.slider, self.values, self.to_position = slider, tuple(values), to_position
+        self.setMinimumHeight(self.fontMetrics().height() + 2)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self):
+        return QtCore.QSize(self.slider.sizeHint().width(), self.fontMetrics().height() + 2)
+
+    def label_rects(self) -> list[tuple[str, QtCore.QRectF]]:
+        """(text, rectangle) of each label, centred on its handle position
+        and kept inside the widget."""
+        metrics = self.fontMetrics()
+        offset = (self.slider.mapTo(self.window(), QtCore.QPoint(0, 0)).x()
+                  - self.mapTo(self.window(), QtCore.QPoint(0, 0)).x())
+        rects = []
+        for value in self.values:
+            text = f"{value:g}" if value != int(value) else f"{value:.1f}"
+            width = metrics.horizontalAdvance(text)
+            centre = offset + slider_value_x(self.slider, self.to_position(value))
+            left = min(max(centre - width / 2.0, 0.0), self.width() - width)
+            rects.append((text, QtCore.QRectF(left, 0.0, width, float(self.height()))))
+        return rects
+
+    def paintEvent(self, _event) -> None:
+        painter = QtGui.QPainter(self)
+        painter.setPen(self.palette().color(QtGui.QPalette.ColorRole.WindowText))
+        for text, rect in self.label_rects():
+            painter.drawText(rect, int(QtCore.Qt.AlignmentFlag.AlignCenter), text)
+        painter.end()
 
 
 @dataclass
@@ -211,9 +269,16 @@ class SubtractPanel(QtWidgets.QWidget):
         self.slider.setRange(0, round((SLIDER_MAX - SLIDER_MIN) / SLIDER_STEP))
         self.slider.setToolTip(f"Fine α, {SLIDER_MIN}–{SLIDER_MAX}; the plot follows")
         self.slider.valueChanged.connect(self._on_slider)
-        adjust.addWidget(self.slider)
-        adjust.addWidget(self._row(QtWidgets.QLabel(f"{SLIDER_MIN}"), QtWidgets.QLabel("1.0"),
-                                   QtWidgets.QLabel(f"{SLIDER_MAX}")))
+        self.slider.setTickPosition(QtWidgets.QSlider.TickPosition.TicksBelow)
+        self.slider.setTickInterval(round(0.1 / SLIDER_STEP))
+        self.slider_scale = SliderScale(self.slider, SLIDER_LABELS, self.slider_position)
+        scale_box = QtWidgets.QWidget()
+        scale_layout = QtWidgets.QVBoxLayout(scale_box)
+        scale_layout.setContentsMargins(0, 0, 0, 0)
+        scale_layout.setSpacing(0)
+        scale_layout.addWidget(self.slider)
+        scale_layout.addWidget(self.slider_scale)
+        adjust.addWidget(scale_box)
         adjust.addWidget(self._button("Use this α and β for all rows", self.copy_parameters_to_all))
         layout.addWidget(adjust_group)
 
@@ -368,11 +433,15 @@ class SubtractPanel(QtWidgets.QWidget):
         self._sync_slider()
 
     def _sync_slider(self) -> None:
-        value = self.alpha(self._selected_row())
-        position = round((min(max(value, SLIDER_MIN), SLIDER_MAX) - SLIDER_MIN) / SLIDER_STEP)
+        position = self.slider_position(self.alpha(self._selected_row()))
         self.slider.blockSignals(True)
         self.slider.setValue(position)
         self.slider.blockSignals(False)
+
+    @staticmethod
+    def slider_position(value: float) -> int:
+        """The slider position of alpha ``value`` (clipped to 0.8-1.2)."""
+        return round((min(max(value, SLIDER_MIN), SLIDER_MAX) - SLIDER_MIN) / SLIDER_STEP)
 
     def _on_slider(self, position: int) -> None:
         self.alpha_spins[self._selected_row()].setValue(
@@ -420,7 +489,7 @@ class SubtractPanel(QtWidgets.QWidget):
         single = len(rows) == 1
         self._show_scaled.setEnabled(single)
         for row in rows:
-            colour = f"C{row % 10}"
+            colour = ROW_COLOURS[row % len(ROW_COLOURS)]
             tag = f"[{row + 1}] "
             pair = self.pairs[row]
             sample, background = self._curve(pair.sample), self._curve(pair.background)

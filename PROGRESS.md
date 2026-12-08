@@ -566,3 +566,30 @@ Departures (by choice, documented):
        - timing: 22 serials 30 s → 7 s with 8 processes, 2 s without figures.
      - Tests: `TestParallel` (4), `test_parallel_run_without_figures`. 149 tests
        pass.
+- **2026-12-08**, user requests:
+  1. **1D Process: Update list.** The Log file keeps growing during measurements.
+     - *Update list* (under Open Log… / Open data folder…) re-reads the loaded Log
+       (or folder: `_reload` remembers the source) via `update_list()`.
+     - Kept: ticks, expanded measurements, the filter, edited folders, averages,
+       merges and cached curves (cache entries for files that were missing are
+       dropped, so they are read now).
+     - New shots of a fully ticked measurement are ticked too (its average can
+       include them); new measurements come unticked.
+     - Reported in Messages: new measurements and shots, or "No new measurements
+       or shots."; shots no longer listed as a warning.
+     - Reload icon on the button. *Auto-update (30 s)* checkbox (off by default,
+       `AUTO_UPDATE_S`): a `QTimer` calls `update_list(auto=True)`, skipped while
+       plotting; reports only when something is new, errors go to Messages.
+       (Same behaviour as pySAXSproc, user request 2026-12-08.)
+     - Tests: `test_update_list_adds_shots_written_to_the_log_since`,
+       `test_update_list_of_a_data_folder`,
+       `test_update_list_ticks_new_shots_of_fully_ticked_measurements_and_auto`.
+  2. **Background Subtraction: 20 pairs and aligned α labels.**
+     - `MAX_PAIRS` 12 → 20; row colours `ROW_COLOURS` (C0–C9, then their tab20
+       light partners) so rows 11–20 differ from rows 1–10.
+     - The 0.8/1.0/1.2 labels were three plain labels in a row, not aligned to the
+       slider. Now `SliderScale` paints 0.8, 0.9, 1.0, 1.1, 1.2 under the slider,
+       each centred on the handle position for that value as the style computes it
+       (`slider_value_x`, `QStyle.subControlRect`), at any width; ticks every 0.1.
+     - Tests: `test_slider_labels_line_up_with_the_handle` (two widths),
+       20-row check. 153 tests pass.
