@@ -49,6 +49,16 @@ def panel_width(scroll: QtWidgets.QScrollArea, controls: QtWidgets.QWidget,
     return width
 
 
+#: Push-button text colour (user request 2026-12-14: blue, easier to read); grey when disabled.
+BUTTON_TEXT_COLOUR = "#0b57d0"
+BUTTON_DISABLED_COLOUR = "#9aa0a6"
+
+
+def button_style_sheet() -> str:
+    return (f"QPushButton {{ color: {BUTTON_TEXT_COLOUR}; }}\n"
+            f"QPushButton:disabled {{ color: {BUTTON_DISABLED_COLOUR}; }}")
+
+
 def font_style_sheet(point_size: float) -> str:
     return f"QWidget {{ font-size: {point_size:g}pt; }}"
 
@@ -63,10 +73,12 @@ def apply_gui_font(application: QtWidgets.QApplication, point_size: float = GUI_
 
 def apply_style_fixes(application: QtWidgets.QApplication) -> None:
     """Add the font size (that of the application font) and the cell-editor
-    colours to the application's style sheet; calling it again adds nothing."""
+    colours and the blue button text to the application's style sheet;
+    calling it again adds nothing."""
     current = application.styleSheet()
     parts = [current] if current else []
-    for sheet in (font_style_sheet(application.font().pointSizeF()), editor_style_sheet(application.palette())):
+    for sheet in (font_style_sheet(application.font().pointSizeF()), editor_style_sheet(application.palette()),
+                  button_style_sheet()):
         if sheet not in current:
             parts.append(sheet)
     application.setStyleSheet("\n".join(parts))

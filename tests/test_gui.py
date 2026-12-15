@@ -58,6 +58,17 @@ class TestMainWindow(unittest.TestCase):
             self.assertIn(selector, sheet)
         self.app.setStyleSheet(before)
 
+    def test_button_text_is_blue(self):
+        from pybiosaxsmat.viewer.style import BUTTON_TEXT_COLOUR, apply_style_fixes
+
+        before = self.app.styleSheet()
+        apply_style_fixes(self.app)
+        apply_style_fixes(self.app)                    # only once
+        sheet = self.app.styleSheet()
+        self.assertEqual(sheet.count(f"QPushButton {{ color: {BUTTON_TEXT_COLOUR}; }}"), 1)
+        self.assertIn("QPushButton:disabled", sheet)
+        self.app.setStyleSheet(before)
+
     def test_gui_font_is_11pt_everywhere(self):
         """11 pt (user, 2026-12-05) also on tables, headers, menu and status bars,
         which a style sheet would otherwise leave at the system size; panels fit."""
@@ -168,6 +179,77 @@ class TestOneDTab(unittest.TestCase):
         finally:
             panel_module.EVENT_INTERVAL_S = saved
 
+    def test_many_curves_one_collection_capped_error_bars_and_picking(self):
+        """1000+ curves: shots drawn as one LineCollection (faster), still
+        pickable one by one; error bars only on the first curves."""
+        import pybiosaxsmat.oned.panel as panel_module
+
+        n = self._many_curves(panel_module.COLLECTION_MIN_CURVES + 20)
+        self.tab._check_all(True)
+        plot = self.tab.plot
+        self.assertIsNotNone(plot.collection)
+        self.assertEqual(len(plot.collection.get_segments()), n)
+        self.assertEqual(len(plot.lines), n)               # one (undrawn) line per curve
+        self.assertLess(len(plot.axes.lines), 10)           # q lines, limits -- not n lines
+        # autoscaling sees the collection's data
+        from oned_data import Q_SAXS
+        x0, x1 = plot.axes.get_xlim()
+        self.assertLessEqual(x0, Q_SAXS[Q_SAXS > 0].min())
+        self.assertGreaterEqual(x1, Q_SAXS.max())
+        # a click on curve 7 picks it
+        name = next(label for label in plot.lines if "_00007" in label)
+        line = plot.lines[name]
+        plot.canvas.draw()
+        x, y = plot.axes.transData.transform((line.get_xdata()[40], line.get_ydata()[40]))
+        label = panel_module.nearest_line(plot.lines, x, y, axes=plot.axes)
+        self.assertTrue(label.startswith("Smany_00001_"))
+        # the legend is cut short
+        self.assertIn("more", plot.legend.get_texts()[-1].get_text())
+        # error bars: only the first ERRORBAR_MAX_CURVES curves
+        self.tab._error_check.setChecked(True)
+        self.assertTrue(plot.error_bars_capped)
+        self.assertEqual(len(plot.lines), n)
+        self.assertIn("Error bars on the first", self.tab._progress_label.text())
+        self.tab._error_check.setChecked(False)
+        self.assertFalse(plot.error_bars_capped)
+        # few curves: plain lines as before
+        self.tab._check_all(False)
+        self.tab.tree.topLevelItem(0).child(0).setCheckState(0, self._checked())
+        self.tab.flush_redraw()
+        self.assertIsNone(plot.collection)
+        self.assertTrue(any("_00001" in line.get_label() for line in plot.axes.lines))
+
+    def test_ticking_a_measurement_plots_once(self):
+        """Ticking a measurement ticks each shot (one signal per shot); the plot
+        is drawn once, not once per shot (1000 shots took ~100 s)."""
+        from PyQt6 import QtCore as C
+
+        n = self._many_curves(40)
+        top = self.tab.tree.topLevelItem(0)
+        self.assertEqual(top.childCount(), n)
+        calls = []
+        original = self.tab._redraw_once
+        self.tab._redraw_once = lambda: (calls.append(1), original())
+        try:
+            top.setCheckState(0, C.Qt.CheckState.Checked)
+            self.assertEqual(calls, [])                     # collected ...
+            self.app.processEvents()                        # ... and drawn when Qt is idle
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(self.tab.plotted), n)
+            calls.clear()
+            top.setCheckState(0, C.Qt.CheckState.Unchecked)
+            self.app.processEvents()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(self.tab.plotted, {})
+        finally:
+            self.tab._redraw_once = original
+
+    @staticmethod
+    def _checked():
+        from PyQt6 import QtCore as C
+
+        return C.Qt.CheckState.Checked
+
     def test_log_builds_the_measurement_tree_and_default_folders(self):
         self.assertTrue(self.tab.load_log(self.log))
         self.assertEqual(self.tab.tree.topLevelItemCount(), 3)
@@ -270,6 +352,7 @@ class TestOneDTab(unittest.TestCase):
 
         self.tab.load_log(self.log)
         self.tab.tree.topLevelItem(0).setCheckState(0, C.Qt.CheckState.Checked)
+        self.tab.flush_redraw()
         self.assertEqual(len(self.tab.plotted), 6)              # 3 SAXS + 3 WAXS
         self.assertIn("Wtest239_00028_00003", self.tab.plotted)
         self.tab._on_curve_picked("Wtest239_00028_00003")       # click the outlier's WAXS
@@ -908,6 +991,27 @@ class TestSecTab(unittest.TestCase):
     def text(self):
         return self.tab.messages.toPlainText()
 
+    def test_background_subtraction_layout(self):
+        """Background and Sample share one row, each about half as wide; the
+        alpha / beta labels sit right next to their values."""
+        from PyQt6 import QtWidgets as W
+
+        self.tab.plots.setCurrentIndex(2)
+        self.tab.resize(1400, 900)
+        self.tab.show()
+        self.app.processEvents()
+        bkg, sample = self.tab.bkg_box, self.tab.sample_box
+        box = bkg.parentWidget()
+        self.assertEqual(bkg.geometry().center().y(), sample.geometry().center().y())
+        self.assertLess(bkg.geometry().right(), sample.geometry().left())
+        self.assertLess(bkg.width(), box.width() / 2)
+        self.assertLessEqual(abs(bkg.width() - sample.width()), 4)
+        labels = {label.text(): label for label in box.findChildren(W.QLabel)}
+        for name, spin in (("α", self.tab.alpha_spin), ("β", self.tab.beta_spin)):
+            gap = spin.geometry().left() - labels[name].geometry().right()
+            self.assertLess(gap, 12, name)
+        self.assertLess(self.tab.alpha_spin.geometry().right(), self.tab.beta_spin.geometry().left())
+
     def test_default_folders_and_integration_writes_iqarea(self):
         self.assertEqual(self.tab.saxs_edit.text(), self.folder)
         self.assertEqual(self.tab.result_edit.text(), os.path.join(self.root, "Processed", "SEC"))
@@ -1152,6 +1256,8 @@ class TestSecTab(unittest.TestCase):
         np.testing.assert_allclose(result.intensity, sample.intensity - background.intensity, rtol=1e-6, atol=1e-12)
         labels = [line.get_label() for line in self.tab.curves_page.figure.axes[0].lines]
         self.assertIn("Sprot_peak1_00012_bsub.dat", labels)
+        self.assertIn("Sprot_bkg1_00012.avg", labels)
+        self.assertIn("Sprot_peak1_00012.avg", labels)
         # Choices can change: the second buffer, α 0.9, β 0.001; the list survives a refresh.
         self.tab.bkg_box.setCurrentIndex(self.tab.bkg_box.findText("Sprot_bkg2_00012.avg"))
         self.tab.alpha_spin.setValue(0.9)
@@ -1170,8 +1276,42 @@ class TestSecTab(unittest.TestCase):
         self.tab.set_bsub_file(self.tab.bkg_box, other)
         self.tab.refresh_bsub_files()
         self.assertEqual(self.tab.bkg_box.currentData(), other)
+        labels = [line.get_label() for line in self.tab.curves_page.figure.axes[0].lines]
+        self.assertIn("elsewhere.dat  (background)", labels)          # the choice is shown
+        # After Clear plot, a subtraction shows its sample, background and result.
         self.tab.clear_averages()
         self.assertEqual(len(self.tab.curves_page.figure.axes[0].lines), 0)
+        path = self.tab.subtract_background()
+        lines = self.tab.curves_page.figure.axes[0].lines
+        self.assertEqual([line.get_label() for line in lines],
+                         ["elsewhere.dat  (background)", "Sprot_peak1_00012.avg  (sample)",
+                          "Sprot_peak1_00012_bsub.dat"])
+        self.assertEqual(lines[0].get_linestyle(), "--")
+        self.assertGreater(lines[2].get_linewidth(), lines[1].get_linewidth())
+        self.tab.clear_averages()
+        self.assertEqual(len(self.tab.curves_page.figure.axes[0].lines), 0)
+
+    def test_averaging_chooses_the_background_and_sample_just_averaged(self):
+        from PyQt6 import QtCore as C
+
+        sd = self.sd
+        self.integrate()
+        self.tab.set_range(0, *sd.ZONE1)
+        self.tab.set_range(1, *sd.ZONE2)
+        self.tab.set_range(2, 145, 155)
+        self.tab.average_ranges()
+        self.assertEqual(self.tab.bkg_box.currentText(), "Sprot_bkg1_00012.avg")
+        # now only the second buffer and a second peak range: they become the choices
+        self.tab.range_table.item(0, 0).setCheckState(C.Qt.CheckState.Unchecked)
+        self.tab.range_table.item(2, 0).setCheckState(C.Qt.CheckState.Unchecked)
+        self.tab.set_range(3, 140, 150)
+        self.tab.average_ranges()
+        self.assertEqual(self.tab.bkg_box.currentText(), "Sprot_bkg2_00012.avg")
+        self.assertEqual(self.tab.sample_box.currentText(), "Sprot_peak2_00012.avg")
+        labels = [line.get_label() for line in self.tab.curves_page.figure.axes[0].lines]
+        self.assertIn("Sprot_bkg2_00012.avg", labels)
+        self.assertIn("Sprot_peak2_00012.avg", labels)
+        self.assertEqual(len(labels), len(set(labels)))                # averaged again: drawn once
 
     def test_errors_are_reported(self):
         self.assertIsNone(self.tab.estimate_concentration())

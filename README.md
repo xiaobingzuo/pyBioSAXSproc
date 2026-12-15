@@ -30,7 +30,7 @@ bioSAXSmat2's SEC and TRSAXS tabs (`../bioSAXSmat2.txt`, the text of `bioSAXSmat
 ## Current status
 
 Five tabs work: **1D Process**, **Background Subtraction**, **1D Batch Process**,
-**SEC-SAXS** and **TR-SAXS**. 153 tests pass, including offscreen tests that drive the real
+**SEC-SAXS** and **TR-SAXS**. 159 tests pass, including offscreen tests that drive the real
 widgets and a real ATSAS run (skipped where ATSAS is not installed). The batch tab
 was tested on real 12-ID-B data (Zuo_July8_Bio serials 24–32) in pySAXSproc before
 the split; the SEC-SAXS tab on Zuo_Sep22_2026 serial 95 (690 frames), where its
@@ -73,7 +73,7 @@ pyBioSAXSmat/
 │   │   ├── figures.py    ← Qt-free: the Shot check figure (screen and PNG)
 │   │   └── panel.py      ← the TR-SAXS tab
 │   └── viewer/           ← Qt helpers only (qtcompat, typed_spin); name kept from pySAXSproc
-├── tests/                ← 153 tests; python -I -m unittest discover -s tests
+├── tests/                ← 159 tests; python -I -m unittest discover -s tests
 ├── testdata/             ← GNOM output fixture
 └── tools/diagnose_qt.py  ← when PyQt6 fails to load
 ```
@@ -130,6 +130,9 @@ The left control panels widen to fit the text, up to 760 px; anything wider
 scrolls. Plots keep matplotlib's sizes (titles 12 pt, axes 10 pt, legends 7–8 pt).
 To change the GUI size, edit `GUI_POINT_SIZE` in `src/pybiosaxsmat/viewer/style.py`.
 
+Button labels are **blue** (`#0b57d0`) so they stand out from the other text; disabled
+buttons are grey. The colour is `BUTTON_TEXT_COLOUR` in the same file.
+
 ## User guide
 
 ### 1D Process: averaging repeated shots and merging SAXS with WAXS
@@ -161,7 +164,7 @@ WAXS twin is the same name starting with `W`; PE-detector shots start with `P`.
     include them. New measurements come in unticked.
   - Messages says how many measurements and shots are new, or "No new measurements
     or shots."
-  - **Auto-update (30 s)**, off by default, does this by itself every 30 seconds
+  - **Auto-update (10 s)**, off by default, does this by itself every 10 seconds
     while an experiment is running (it reports only when something is new).
 
 The list shows each measurement with its shots underneath, plus the date from the
@@ -177,8 +180,24 @@ can be changed:
 Each shot gets its own colour, shared by its SAXS and WAXS curves.
 
 Ticking very many curves can take a long time to read and draw. Meanwhile:
-- **Stop plotting** (bottom of the list) ends it, showing the curves read so far;
-- changing the ticks starts the plot again with the new selection. *Style* sets the
+- **Stop plotting** (bottom of the list) ends it, showing the curves read so far
+  (also when pressed while the files are still being read);
+- changing the ticks starts the plot again with the new selection.
+
+To keep 1000+ curves manageable:
+- ticking a measurement plots once, however many shots it has (it used to redraw
+  once per shot: ticking a 1000-shot measurement on the network drive took 109 s,
+  unticking 72 s; now 2.8 s and 0.1 s);
+- files are read 8 at a time (on the W: network drive 1000 files take ~1.5 s
+  instead of ~7 s) and each file only once;
+- from 100 shot curves on, they are drawn together in one go (ticking 1000
+  curves: ~1.6 s instead of ~2.6 s); clicking a curve still picks it;
+- **error bars** are drawn on the first 50 curves only: they are ~100 times slower
+  than plain lines (1000 curves with error bars took 25 s, and 12 s again at every
+  zoom). The line under the list says so when this happens.
+
+A zoom or pan with 1000 curves still takes ~0.7 s: that is matplotlib drawing
+every point. *Style* sets the
 axes: logxy, logx, logy or linear. To remove an outlier:
 - **left-click its curve** in the plot; the shot is named and selected in the list,
   then press **Untick picked**;
@@ -516,13 +535,17 @@ and DNA. Single curves can still be ticked or unticked in the list.
 
     I_sub(q) = I_sample(q) − α·I_background(q) − β
 
-- **Background** and **Sample** list the averages made in this session and the
-  `.avg` files of the results folder.
-- The first `*_bkg1` is chosen as the background and the first `*_peak1` as the
-  sample. Either can be changed, and **…** picks any other 1-D file.
+- **Background** and **Sample** (side by side in one row) list the averages made
+  in this session and the `.avg` files of the results folder.
+- After **Average ticked ranges**, the first background and the first sample just
+  averaged are chosen (otherwise the first `*_bkg1` and the first `*_peak1`). Either
+  can be changed, and **…** picks any other 1-D file. The chosen background (dashed)
+  and sample are drawn in the plot, also when they are files from elsewhere.
 - α = 1 and β = 0 by default.
 - **Subtract, save and plot** writes `<sample>_bsub.dat` to the results folder. The
-  header names both files and gives α and β. The errors add in quadrature, as in
+  header names both files and gives α and β. The plot shows the subtracted curve
+  (thick) **with its sample and background**, so the subtraction can be checked by eye
+  — also after **Clear plot**. The errors add in quadrature, as in
   the Background Subtraction tab. The result is drawn as a thick line on the
   *Averaged curves* plot.
 - Windows file names ignore case, so this file replaces a MATLAB

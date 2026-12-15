@@ -123,6 +123,35 @@ class TestCurvesAndAveraging(unittest.TestCase):
             handle.write("0.1 4 0.5 99\n0.2 9 0.6 99\n")
         np.testing.assert_allclose(read_curve(path).error, [0.5, 0.6])   # 4th column ignored
 
+    def test_fast_reader_equals_line_by_line(self):
+        """The one-go numpy parse gives what the line-by-line reader gives."""
+        from pybiosaxsmat.oned import curves as curves_module
+
+        folder = tempfile.mkdtemp()
+        texts = {
+            "three": "# Image Filename: x.tif\n0.1 4 0.5\n0.2 9 0.6\n0 0 0\n0.3 1e-3 2E-4\n",
+            "two": "% sample : water\n0.1 4\n0.2 9\n",
+            "four": "0.1 4 0.5 99\n0.2 9 0.6 98\n",
+            "comma": "0.1, 4, 0.5\n0.2, 9, 0.6\n",
+            "text lines": "q I err\n0.1 4 0.5\nend of data\n0.2 9 0.6\n",
+            "ragged": "0.1 4 0.5\n0.2 9\n0.3 1 0.1 7\n",
+            "nan": "0.1 nan 0.5\n0.2 9 0.6\n",
+        }
+        saved = curves_module._fast_rows
+        for name, text in texts.items():
+            path = os.path.join(folder, name.replace(" ", "_") + ".dat")
+            with open(path, "w") as handle:
+                handle.write(text)
+            fast = read_curve(path)
+            curves_module._fast_rows = lambda lines: None
+            try:
+                slow = read_curve(path)
+            finally:
+                curves_module._fast_rows = saved
+            for a, b in ((fast.q, slow.q), (fast.intensity, slow.intensity), (fast.error, slow.error)):
+                np.testing.assert_array_equal(a, b, err_msg=name)
+            self.assertEqual(fast.header, slow.header, name)
+
     def test_average_matches_saxslee_formula(self):
         q = np.linspace(0.01, 0.1, 5)
         curves = [Curve(q, np.full(5, v), np.full(5, e), f"Sx_00001_0000{i}")

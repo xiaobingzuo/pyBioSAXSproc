@@ -7,7 +7,7 @@ Python counterpart of SAXSLee's 1-D workflow and of SWAXSmerge:
    grouped into measurements: ``S<sample>_<serial1>`` with its repeated shots
    ``_<serial2>`` underneath.  **Update list** reads the Log (or folder)
    again and adds the shots written since, keeping ticks and averages
-   (*Auto-update*: every 30 s).
+   (*Auto-update*: every 10 s).
 2. Tick shots to plot them -- each shot in its own colour, its SAXS curve
    and WAXS twin sharing it.  **Untick a shot to remove it** (an outlier) from the
    plot and from the average -- or **right-click its curve**.  Left-clicking a
@@ -64,7 +64,7 @@ SELECTION_STYLE = ("QListWidget::item:selected { background: #505050; color: whi
 EVENT_INTERVAL_S = 0.05
 
 #: Seconds between automatic list updates (Auto-update).
-AUTO_UPDATE_S = 30.0
+AUTO_UPDATE_S = 10.0
 
 
 def pair_saxs_waxs(labels: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
@@ -87,13 +87,26 @@ PICK_DISTANCE_PX = 8
 #: Longest legend; beyond it the last entry reads "... and N more".
 LEGEND_MAX_ENTRIES = 40
 
+#: Error bars cost ~100x a plain line (1000 curves: 11 s against 0.1 s, and
+#: again at every zoom), so only the first ERRORBAR_MAX_CURVES get them.
+ERRORBAR_MAX_CURVES = 50
 
-def nearest_line(lines: dict, x: float, y: float, max_distance: float = PICK_DISTANCE_PX):
+#: From this many shot curves on, they are drawn as one LineCollection: each
+#: redraw (zoom, pan, resize) is ~4x faster than with one Line2D per curve.
+#: Each curve still has its own (undrawn) Line2D for picking and the legend.
+COLLECTION_MIN_CURVES = 100
+
+#: Files are read by this many threads at once (fast on a network drive).
+READ_THREADS = 8
+
+
+def nearest_line(lines: dict, x: float, y: float, max_distance: float = PICK_DISTANCE_PX, axes=None):
     """Label of the curve nearest to screen point (x, y), or "" if none is close.
 
     Distance is measured to the curve's line *segments* in display (pixel)
     coordinates, so it is the same on linear and log axes and favours the
-    curve actually under the pointer when several overlap.
+    curve actually under the pointer when several overlap.  ``axes``: the
+    axes for lines not added to one (curves drawn as a LineCollection).
     """
     best_label, best = "", float(max_distance)
     point = np.array([x, y])
@@ -105,7 +118,7 @@ def nearest_line(lines: dict, x: float, y: float, max_distance: float = PICK_DIS
         if len(xy) == 0:
             continue
         try:
-            pts = line.axes.transData.transform(xy)
+            pts = (line.axes or axes).transData.transform(xy)
         except ValueError:          # e.g. non-positive data on a log axis
             continue
         pts = pts[np.all(np.isfinite(pts), axis=1)]
@@ -152,6 +165,8 @@ class CurvePlot(QtWidgets.QWidget):
         self.canvas.mpl_connect("button_press_event", self._on_press)
         self.lines: dict[str, object] = {}
         self.legend = None
+        self.error_bars_capped = False
+        self.collection = None          # the shot curves, when drawn as one collection
         self.q_lines: list = []
         # The limits matplotlib chose last time, and for which plot style: a
         # view that differs from them was set by the user (zoom / pan).
@@ -163,7 +178,7 @@ class CurvePlot(QtWidgets.QWidget):
             return
         if self.legend is not None and self.legend.contains(event)[0]:
             return                      # a click on the legend drags it, nothing else
-        label = nearest_line(self.lines, event.x, event.y)
+        label = nearest_line(self.lines, event.x, event.y, axes=self.axes)
         if not label:
             return
         if event.button == 3:
@@ -200,6 +215,13 @@ class CurvePlot(QtWidgets.QWidget):
         widths = {"shot": 1.0, "avg": 2.4, "merged": 2.6, "merged_shot": 2.2, "extra": 1.4,
                   "sample": 1.2, "background": 1.2, "subtracted": 2.4, "scaled_bg": 1.8}
         linestyles = {"extra": "--", "background": "--", "scaled_bg": ":"}
+        self.error_bars_capped = error_bars and len(items) > ERRORBAR_MAX_CURVES
+        from matplotlib.lines import Line2D
+
+        n_shots = sum(1 for item in items if item[3] == "shot")
+        collect = n_shots >= COLLECTION_MIN_CURVES
+        segments, segment_colours = [], []
+        self.collection = None
         for number, (label, curve, colour, kind) in enumerate(items):
             if keep_going is not None and not keep_going(number, len(items)):
                 break
@@ -207,7 +229,14 @@ class CurvePlot(QtWidgets.QWidget):
             linestyle = linestyles.get(kind, "-")
             if kind == "merged":
                 colour = "black"
-            if error_bars:
+            if (collect and kind == "shot" and label != highlight
+                    and not (error_bars and number < ERRORBAR_MAX_CURVES)):
+                # drawn with the others in one collection; this line is for picking / legend
+                line = Line2D(curve.q, curve.intensity, color=colour, linewidth=width,
+                              linestyle=linestyle, label=label)
+                segments.append(np.column_stack([curve.q, curve.intensity]))
+                segment_colours.append(colour)
+            elif error_bars and number < ERRORBAR_MAX_CURVES:
                 container = ax.errorbar(curve.q, curve.intensity, yerr=curve.error,
                                         color=colour, linewidth=width, linestyle=linestyle,
                                         elinewidth=0.6, label=label)
@@ -216,6 +245,23 @@ class CurvePlot(QtWidgets.QWidget):
                 (line,) = ax.plot(curve.q, curve.intensity, color=colour, linewidth=width,
                                   linestyle=linestyle, label=label)
             self.lines[label] = line
+        if segments:
+            from matplotlib.collections import LineCollection
+
+            self.collection = LineCollection(segments, colors=segment_colours,
+                                             linewidths=widths["shot"], zorder=1.9)   # under averages
+            ax.add_collection(self.collection, autolim=False)
+            # relim() ignores collections: three points carry the data limits
+            # (each axis's min, max and smallest positive value, for log axes).
+            q = np.concatenate([s[:, 0] for s in segments])
+            i = np.concatenate([s[:, 1] for s in segments])
+            corners = []
+            for values in (q, i):
+                values = values[np.isfinite(values)]
+                positive = values[values > 0]
+                corners.append([values.min(), values.max(), positive.min() if positive.size else values.min()]
+                               if values.size else [np.nan] * 3)
+            ax.plot(corners[0], corners[1], linestyle="none", label="_limits")
         ax.set_xscale("log" if style in ("logxy", "logx") else "linear")
         ax.set_yscale("log" if style in ("logxy", "logy") else "linear")
         ax.set_xlabel("q (Å⁻¹)")
@@ -391,6 +437,10 @@ class OneDPanel(QtWidgets.QWidget):
         self.tree.setHeaderLabels(["Measurement / shot", "Date"])
         self.tree.setColumnWidth(0, 200)
         self.tree.itemChanged.connect(self._on_item_changed)
+        self._redraw_timer = QtCore.QTimer(self)
+        self._redraw_timer.setSingleShot(True)
+        self._redraw_timer.setInterval(0)
+        self._redraw_timer.timeout.connect(self.redraw)
         layout.addWidget(self.tree, 1)
         layout.addWidget(self._row(
             self._button("All", lambda: self._check_all(True), "Tick every shown measurement"),
@@ -615,7 +665,7 @@ class OneDPanel(QtWidgets.QWidget):
         averages, merges and the curves already read (a file that was missing
         is tried again).  New shots of a fully ticked measurement are ticked
         too, so its average can include them; new measurements come unticked.
-        ``auto`` (the 30 s timer): errors go to Messages instead of a dialog
+        ``auto`` (the Auto-update timer): errors go to Messages instead of a dialog
         and "nothing new" is not reported.  Returns the number of new shots."""
         if self._reload is None:
             return 0
@@ -751,7 +801,17 @@ class OneDPanel(QtWidgets.QWidget):
         self.redraw()
 
     def _on_item_changed(self, _item, _column) -> None:
+        """Ticking a measurement ticks each of its shots, one itemChanged per
+        shot: redrawing at each made a 1000-shot measurement draw 1, 2, ...,
+        1000 curves (~500 000 curves, ~100 s).  Now the changes are collected
+        and plotted once, as soon as Qt is idle."""
         if not self._updating:
+            self._redraw_timer.start()
+
+    def flush_redraw(self) -> None:
+        """Do a pending (collected) redraw now."""
+        if self._redraw_timer.isActive():
+            self._redraw_timer.stop()
             self.redraw()
 
     # -- folders -------------------------------------------------------------
@@ -817,6 +877,7 @@ class OneDPanel(QtWidgets.QWidget):
     def redraw(self) -> None:
         """Plot the ticked curves.  While it runs, a new selection restarts it
         and *Stop plotting* ends it with the curves read so far."""
+        self._redraw_timer.stop()          # a collected redraw is covered by this one
         if self._busy:                     # called again from the event loop: start over afterwards
             self._redraw_pending = True
             return
@@ -835,6 +896,47 @@ class OneDPanel(QtWidgets.QWidget):
             self._stop_requested = False
             self.stop_button.setEnabled(False)
 
+    def _prefetch(self, checked: dict[str, list[str]]) -> bool:
+        """Read the ticked shots' files not read yet, READ_THREADS at a time
+        (a network drive answers one file slowly, many in parallel quickly).
+        The GUI stays live; False when Stop was pressed or the selection
+        changed (the files read so far are kept)."""
+        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+        paths = []
+        for stems in checked.values():
+            for stem in stems:
+                if self._show_saxs.isChecked():
+                    paths.append(self.folders.saxs_file(stem))
+                if self._show_waxs.isChecked():
+                    paths.append(self.folders.waxs_file(stem))
+        paths = list(dict.fromkeys(p for p in paths if p and p not in self._cache))
+        if len(paths) < 2:
+            return True
+
+        def read(path):
+            try:
+                return read_curve(path) if os.path.isfile(path) else None
+            except (OSError, ValueError):
+                return None
+
+        done = 0
+        executor = ThreadPoolExecutor(max_workers=READ_THREADS)
+        try:
+            pending = {executor.submit(read, path): path for path in paths}
+            while pending:
+                finished, _ = wait(pending, timeout=EVENT_INTERVAL_S or 0.01, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    self._cache[pending.pop(future)] = future.result()
+                    done += 1
+                if not self._keep_going(done, len(paths), "Reading files"):
+                    for future in pending:
+                        future.cancel()
+                    return False
+            return True
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
     def _redraw_once(self) -> None:
         items = []
         self.plot_stopped = False
@@ -843,6 +945,11 @@ class OneDPanel(QtWidgets.QWidget):
         self.plotted = {}
         colours = [f"C{i % 10}" for i in range(10)]
         missing = []
+        cached_only = False                 # Stop while reading: plot the files read so far
+        if self.folders is not None and not self._prefetch(self.checked_shots()):
+            if self._redraw_pending:
+                return
+            cached_only = True
         if self.folders is not None:
             # One colour per shot (its SAXS and WAXS share it), so the odd one
             # out among repeats can be told apart; a measurement's average
@@ -853,7 +960,10 @@ class OneDPanel(QtWidgets.QWidget):
                     break
                 colour = colours[shot_number % 10]
                 for stem in stems:
-                    if not self._keep_going(read, wanted, "Reading"):
+                    if cached_only:
+                        if self.folders.saxs_file(stem) not in self._cache:
+                            continue
+                    elif not self._keep_going(read, wanted, "Reading"):
                         if self._redraw_pending:
                             return
                         self.plot_stopped = True
@@ -887,6 +997,9 @@ class OneDPanel(QtWidgets.QWidget):
         self.plotted = {label: curve for label, curve, _c, _k in items}
         q_lines = ((self._q1_spin.value(), self._q2_spin.value())
                    if self._show_q_check.isChecked() else None)
+        self.plot_stopped = self.plot_stopped or cached_only
+        if cached_only:
+            self._stop_requested = False        # Stop ended the reading; draw what was read
         drawn = self.plot.draw(items, self._style_box.currentText(), self._error_check.isChecked(),
                                self._legend_check.isChecked(), q_lines, self._picked,
                                keep_going=lambda done, total: self._keep_going(done, total, "Drawing"))
@@ -900,7 +1013,9 @@ class OneDPanel(QtWidgets.QWidget):
             self._progress_label.setText(message)
             self.status_message.emit(message)
             return
-        self._progress_label.setText("")
+        self._progress_label.setText(
+            f"Error bars on the first {ERRORBAR_MAX_CURVES} curves only (they are slow to draw)."
+            if self.plot.error_bars_capped else "")
         if missing:
             self.status_message.emit(f"{len(missing)} ticked shot(s) have no 1-D file, e.g. "
                                      f"{self.folders.saxs_file(missing[0])}")
@@ -949,7 +1064,8 @@ class OneDPanel(QtWidgets.QWidget):
                 if self._picked in (label, stem, "W" + stem[1:]):
                     self._picked = ""
                     self._untick_button.setEnabled(False)
-                item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)   # -> redraw
+                item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
+                self.flush_redraw()
                 self.status_message.emit(f"Removed {stem} (SAXS and WAXS) from the plot "
                                          "and the average")
             return
@@ -978,7 +1094,8 @@ class OneDPanel(QtWidgets.QWidget):
             return
         self._picked = ""
         self._untick_button.setEnabled(False)
-        item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)   # -> redraw
+        item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
+        self.flush_redraw()
         self.status_message.emit(f"Removed {stem} (outlier)")
 
     # -- averaging -------------------------------------------------------------

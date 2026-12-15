@@ -133,7 +133,9 @@ class SecPanel(QtWidgets.QWidget):
         self.baseline = None
         self.uv_traces: list[UVTrace] = []
         self.averages = []
-        self.bsub_curves = []
+        self.bsub_curves = []           # (result, bsub path, sample path, background path)
+        self._show_choice = True        # draw the chosen background / sample (off after Clear plot)
+        self._curve_cache: dict[str, tuple[float, object]] = {}
         self.conc_results = []
         self._range_artists: list = []
         self._overlay_limits: dict[str, tuple[float, float]] = {}
@@ -469,31 +471,53 @@ class SecPanel(QtWidgets.QWidget):
     def _build_bsub(self) -> QtWidgets.QWidget:
         """Background subtraction of the averaged curves, below the Averaged curves plot."""
         box = QtWidgets.QGroupBox("Background subtraction:  I_sub = I_sample − α·I_background − β")
-        grid = QtWidgets.QGridLayout(box)
+        layout = QtWidgets.QVBoxLayout(box)
         self.bkg_box = QtWidgets.QComboBox()
         self.sample_box = QtWidgets.QComboBox()
         for combo in (self.bkg_box, self.sample_box):
             combo.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            combo.setMinimumContentsLength(28)
-        self.bkg_box.setToolTip("Default: the first *_bkg1 average")
-        self.sample_box.setToolTip("Default: the first *_peak1 average")
-        grid.addWidget(QtWidgets.QLabel("Background"), 0, 0)
-        grid.addWidget(self.bkg_box, 0, 1)
-        grid.addWidget(self._button("…", lambda: self._browse_bsub(self.bkg_box), "Choose any 1-D file"), 0, 2)
-        grid.addWidget(QtWidgets.QLabel("Sample"), 1, 0)
-        grid.addWidget(self.sample_box, 1, 1)
-        grid.addWidget(self._button("…", lambda: self._browse_bsub(self.sample_box), "Choose any 1-D file"), 1, 2)
+            combo.setMinimumContentsLength(14)
+        self.bkg_box.setToolTip("Default: the background just averaged (else the first *_bkg1); "
+                                "it is drawn dashed in the plot")
+        self.sample_box.setToolTip("Default: the sample just averaged (else the first *_peak1); "
+                                   "it is drawn in the plot")
+        for combo in (self.bkg_box, self.sample_box):
+            combo.currentIndexChanged.connect(self._on_bsub_choice)
+        # Background and Sample side by side, each half the width (user request 2026-12-14)
+        files = QtWidgets.QHBoxLayout()
+        files.setSpacing(4)
+        files.addWidget(QtWidgets.QLabel("Background"))
+        files.addWidget(self.bkg_box, 1)
+        browse = self._button("…", lambda: self._browse_bsub(self.bkg_box), "Choose any 1-D file")
+        browse.setMaximumWidth(36)
+        files.addWidget(browse)
+        files.addSpacing(16)
+        files.addWidget(QtWidgets.QLabel("Sample"))
+        files.addWidget(self.sample_box, 1)
+        browse = self._button("…", lambda: self._browse_bsub(self.sample_box), "Choose any 1-D file")
+        browse.setMaximumWidth(36)
+        files.addWidget(browse)
+        layout.addLayout(files)
         self.alpha_spin = self._spin(1.0, 4, -1e6, 1e6, "Scale of the background (normally close to 1)")
         self.beta_spin = self._spin(0.0, 6, -1e9, 1e9, "Constant subtracted as well (normally close to 0)")
-        grid.addWidget(self._row("α", self.alpha_spin, "β", self.beta_spin), 2, 1)
-        grid.addWidget(self._row(self._button("Refresh list", self.refresh_bsub_files,
+        # alpha and beta labels right next to their values
+        params = QtWidgets.QHBoxLayout()
+        params.setSpacing(4)
+        width = self.alpha_spin.fontMetrics().horizontalAdvance("-0.000000000") + 24
+        for label, spin in (("α", self.alpha_spin), ("β", self.beta_spin)):
+            spin.setFixedWidth(width)
+            params.addWidget(QtWidgets.QLabel(label))
+            params.addWidget(spin)
+            params.addSpacing(16)
+        params.addStretch(1)
+        layout.addLayout(params)
+        layout.addWidget(self._row(self._button("Refresh list", self.refresh_bsub_files,
                                               "List the averages of this session and the .avg files of the "
                                               "results folder"),
                                  self._button("Subtract, save and plot", self.subtract_background,
                                               "Write <sample>_bsub.dat in the results folder and plot it"),
                                  self._button("Clear plot", self.clear_averages,
-                                              "Remove all curves from the plot (files are kept)")), 3, 0, 1, 3)
-        grid.setColumnStretch(1, 1)
+                                              "Remove all curves from the plot (files are kept)")))
         return box
 
     # -- folders ------------------------------------------------------------------------
@@ -838,14 +862,34 @@ class SecPanel(QtWidgets.QWidget):
             lines.append(("ok", f"Folder: {result_folder}"))
             self.averages.extend(written)
             self.refresh_bsub_files()
+            self.choose_just_averaged(written)
+            self._show_choice = True
             self.draw_curves()
             self.plots.setCurrentIndex(2)
         self._report("Average", lines)
         return written
 
     def clear_averages(self) -> None:
+        """Clear plot: remove every curve (files are kept)."""
         self.averages = []
         self.bsub_curves = []
+        self._show_choice = False
+        self.draw_curves()
+
+    def choose_just_averaged(self, written: list) -> None:
+        """Background / Sample lists: the first background and the first sample
+        of the ranges just averaged (a list keeps its choice if none was)."""
+        background = next((a for a in written if getattr(a, "kind", "") == "Buffer" and a.path), None)
+        sample = next((a for a in written if getattr(a, "kind", "") != "Buffer" and a.path), None)
+        for combo, average in ((self.bkg_box, background), (self.sample_box, sample)):
+            if average is not None:
+                combo.blockSignals(True)
+                self.set_bsub_file(combo, average.path)
+                combo.blockSignals(False)
+
+    def _on_bsub_choice(self, _index: int) -> None:
+        """A background or sample was chosen: show it in the plot."""
+        self._show_choice = True
         self.draw_curves()
 
     # -- background subtraction ---------------------------------------------------------------------
@@ -922,7 +966,10 @@ class SecPanel(QtWidgets.QWidget):
         except (OSError, ValueError) as exc:
             self._report(title, [("error", str(exc))])
             return ""
-        self.bsub_curves.append((result, path))
+        self.bsub_curves = [entry for entry in self.bsub_curves
+                            if os.path.normcase(entry[1]) != os.path.normcase(path)]   # redone: replace
+        self.bsub_curves.append((result, path, sample_path, bkg_path))
+        self._show_choice = True
         self.draw_curves()
         self.plots.setCurrentIndex(2)
         self._report(title, [("ok", f"{os.path.basename(sample_path)} − {alpha:g} × {os.path.basename(bkg_path)}"
@@ -1476,24 +1523,64 @@ class SecPanel(QtWidgets.QWidget):
         page.canvas.draw()
         self._show_limits()
 
+    def _read_plot_curve(self, path: str):
+        """A 1-D curve for the plot (cached while the file is unchanged), or None."""
+        try:
+            mtime = os.path.getmtime(path)
+            cached = self._curve_cache.get(path)
+            if cached is None or cached[0] != mtime:
+                self._curve_cache[path] = cached = (mtime, read_curve(path))
+            return cached[1]
+        except (OSError, ValueError):
+            return None
+
     def draw_curves(self) -> None:
+        """The averaged ranges; the chosen background (dashed) and sample when
+        they are other files; each subtraction (thick) with its sample and
+        background -- so the subtraction can be checked by eye."""
         page = self.curves_page
         page.figure.clear()
         ax = page.figure.add_subplot(111)
-        if not self.averages and not self.bsub_curves:
+        drawn: dict[str, str] = {}          # normalised path -> colour
+        colour_number = [0]
+
+        def key(path: str) -> str:
+            return os.path.normcase(os.path.abspath(path))
+
+        def plot(curve, label, style, width, path="", colour=None):
+            if colour is None:
+                colour = f"C{colour_number[0] % 10}"
+                colour_number[0] += 1
+            positive = curve.intensity > 0
+            ax.loglog(curve.q[positive], curve.intensity[positive], style, color=colour, lw=width, label=label)
+            if path:
+                drawn[key(path)] = colour
+            return colour
+
+        def plot_file(path, style, suffix=""):
+            if not path or key(path) in drawn:
+                return
+            curve = self._read_plot_curve(path)
+            if curve is not None:
+                plot(curve, os.path.basename(path) + suffix, style, 1.2, path)
+
+        latest = {}
+        for average in self.averages:                  # averaged again: the latest one
+            latest[key(average.path) if average.path else id(average)] = average
+        for average in latest.values():
+            plot(average.curve, os.path.basename(average.path) or average.curve.name,
+                 "--" if getattr(average, "kind", "") == "Buffer" else "-", 1.2, average.path)
+        if self._show_choice:
+            plot_file(self.bkg_box.currentData(), "--", "  (background)")
+            plot_file(self.sample_box.currentData(), "-", "  (sample)")
+        for result, path, sample_path, bkg_path in self.bsub_curves:
+            plot_file(bkg_path, "--", "  (background)")
+            plot_file(sample_path, "-", "  (sample)")
+            plot(result, os.path.basename(path), "-", 2.4)
+        if not ax.lines:
             ax.text(0.5, 0.5, "Averaged ranges and subtracted curves appear here", ha="center", va="center",
                     transform=ax.transAxes, color="0.4")
-        for i, average in enumerate(self.averages):
-            curve = average.curve
-            positive = curve.intensity > 0
-            ax.loglog(curve.q[positive], curve.intensity[positive],
-                      "--" if getattr(average, "kind", "") == "Buffer" else "-",
-                      color=f"C{i % 10}", lw=1.2, label=os.path.basename(average.path) or curve.name)
-        for j, (curve, path) in enumerate(self.bsub_curves):
-            positive = curve.intensity > 0
-            ax.loglog(curve.q[positive], curve.intensity[positive], "-", lw=2.2,
-                      color=f"C{(len(self.averages) + j) % 10}", label=os.path.basename(path))
-        if self.averages or self.bsub_curves:
+        else:
             ax.legend(fontsize=8)
         ax.set_xlabel("q (Å⁻¹)")
         ax.set_ylabel("I(q)")

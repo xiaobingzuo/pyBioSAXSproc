@@ -577,7 +577,7 @@ Departures (by choice, documented):
        include them); new measurements come unticked.
      - Reported in Messages: new measurements and shots, or "No new measurements
        or shots."; shots no longer listed as a warning.
-     - Reload icon on the button. *Auto-update (30 s)* checkbox (off by default,
+     - Reload icon on the button. *Auto-update (10 s)* checkbox (off by default,
        `AUTO_UPDATE_S`): a `QTimer` calls `update_list(auto=True)`, skipped while
        plotting; reports only when something is new, errors go to Messages.
        (Same behaviour as pySAXSproc, user request 2026-12-08.)
@@ -593,3 +593,64 @@ Departures (by choice, documented):
        (`slider_value_x`, `QStyle.subControlRect`), at any width; ticks every 0.1.
      - Tests: `test_slider_labels_line_up_with_the_handle` (two widths),
        20-row check. 153 tests pass.
+- **2026-12-13**, user request: *Auto-update* interval 30 s → 10 s (`AUTO_UPDATE_S = 10.0`).
+- **2026-12-14**, user requests:
+  1. **SEC-SAXS › Averaged curves › Background subtraction:** Background and Sample
+     in one row, each half the former width (`setMinimumContentsLength` 28 → 14,
+     equal stretch, narrow "…" buttons); α and β in one row with fixed-width fields
+     and the labels right next to them. Test `test_background_subtraction_layout`.
+  2. **Blue button labels** everywhere: `button_style_sheet()` (`QPushButton`
+     colour `BUTTON_TEXT_COLOUR` #0b57d0, grey when disabled) added once by
+     `apply_style_fixes`; the native windows11 button look is kept (checked on a
+     real-platform grab). Test `test_button_text_is_blue`. 155 tests pass.
+  3. **SEC-SAXS › Averaged curves: choices and plot.**
+     - `choose_just_averaged`: after *Average ticked ranges* the Background / Sample
+       lists take the first Buffer / Sample range just averaged (a list keeps its
+       choice if no range of that kind was averaged).
+     - `draw_curves`: the averages (an average redone is drawn once); the chosen
+       background (dashed) and sample when not already drawn (e.g. a file chosen
+       with …), redrawn when the choice changes; every subtraction (thick) with its
+       sample and background. `bsub_curves` entries now carry the sample and
+       background paths; redoing a subtraction replaces its entry. *Clear plot*
+       empties the plot until the next choice, averaging or subtraction.
+     - Tests: `test_averaging_chooses_the_background_and_sample_just_averaged`,
+       `test_background_subtraction_panel` extended. 156 tests pass.
+- **2026-12-14**, user request: *1D Process: plotting / stopping ≥ 1000 curves is
+  very slow.* Measured (1000 curves, offscreen; W: for reading):
+  | Step | Before | After |
+  |---|---|---|
+  | read 1000 files on W: (1406 rows) | 7.4 s (one by one) | 1.5 s (8 threads) |
+  | plot with error bars | 25 s, each zoom 12 s | 2.6 s, each zoom 1.2 s |
+  | tick all (cached files, real display) | 2.6 s | 1.6 s |
+  | one canvas redraw (zoom/pan) | 0.77 s | 0.72 s (Agg rasterising: limit) |
+  - `read_curve`: data lines parsed in one go with `np.loadtxt` (`_fast_rows`); any
+    oddity (text lines, ragged columns, stray comma) falls back to the line-by-line
+    `_slow_rows`. Identical results (`test_fast_reader_equals_line_by_line`).
+  - `OneDPanel._prefetch`: the ticked shots' unread files are read by
+    `READ_THREADS` = 8 threads, GUI live (processEvents every 50 ms); Stop while
+    reading plots the files read so far.
+  - `CurvePlot.draw`: error bars only on the first `ERRORBAR_MAX_CURVES` = 50
+    curves (`error_bars_capped`, noted under the list). From
+    `COLLECTION_MIN_CURVES` = 100 shot curves, shots are one `LineCollection`
+    (zorder under averages/merges); each keeps an undrawn `Line2D` for picking
+    (`nearest_line(..., axes=)`) and the legend; the highlighted (picked) curve is
+    a normal line on top; three invisible-marker points carry the data limits
+    (`relim` ignores collections).
+  - Considered, not done: antialiasing off, path simplification, grid off (no
+    gain: rasterising 600k-1.4M noisy points is the limit); decimating curves
+    (would hide detail when zoomed in to look for outliers).
+  - Test: `test_many_curves_one_collection_capped_error_bars_and_picking`.
+    158 tests pass.
+- **2026-12-14**, user: *"I didn't see much improvement"* (data on a network
+  drive). Reproduced on `Y:\2026_Data\2026_3\Zuo_Dec12_2026` (read-only), Log
+  `Log12122026`, measurement `Swat_00056` (1000 shots, 1428 rows each):
+  tick 108.6 s, untick 72.3 s, tick again (cached) 76.0 s.
+  - **Cause: not the network.** Ticking a measurement makes Qt (auto-tristate) tick
+    each shot, one `itemChanged` per shot, and each started a full redraw: 1, 2,
+    ..., 1000 curves = ~500 000 curve draws. Unticking the same. The earlier
+    benchmarks used the *All* button, which does not do this.
+  - Fix: `_on_item_changed` (re)starts a single-shot 0 ms `QTimer`; the redraw runs
+    once when Qt is idle. `redraw()` cancels a pending one; `flush_redraw()` does it
+    now (used by right-click remove and *Untick picked*, which update at once).
+  - After: tick 2.8 s, untick 0.14 s, tick again 1.4 s, untick one shot 1.4 s.
+  - Test: `test_ticking_a_measurement_plots_once`. 159 tests pass.

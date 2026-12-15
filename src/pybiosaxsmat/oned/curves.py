@@ -46,8 +46,8 @@ def read_curve(path: str) -> Curve:
     the third are ignored; all-zero rows (padding) are dropped (SWAXSmerge's
     readDatFile).  ``% key : value`` header lines are kept in ``header``.
     """
-    rows: list[list[float]] = []
     header: dict[str, str] = {}
+    lines: list[str] = []
     with open(path, encoding="utf-8", errors="replace") as handle:
         for raw in handle:
             line = raw.strip()
@@ -59,21 +59,50 @@ def read_curve(path: str) -> Curve:
                     key, _, value = text.partition(":")
                     header[key.strip()] = value.strip()
                 continue
-            try:
-                values = [float(v) for v in line.replace(",", " ").split()]
-            except ValueError:
-                continue
-            if len(values) >= 2:
-                rows.append(values[:3] if len(values) >= 3 else values[:2] + [np.nan])
-    if not rows:
+            lines.append(line)
+    data = _fast_rows(lines)
+    if data is None:                     # text lines, ragged columns ...: line by line
+        data = _slow_rows(lines)
+    if data is None:
         raise ValueError(f"{os.path.basename(path)}: no data rows")
-    data = np.array(rows, dtype=float)
     data = data[np.any(data[:, :2] != 0, axis=1)]
     error = data[:, 2]
     missing = np.isnan(error)
     error[missing] = np.sqrt(np.abs(data[missing, 1]))
     return Curve(q=data[:, 0], intensity=data[:, 1], error=error,
                  name=os.path.splitext(os.path.basename(path))[0], path=path, header=header)
+
+
+def _fast_rows(lines: list[str]) -> np.ndarray | None:
+    """All lines numeric with the same number of columns (the normal case):
+    parse them in one go with numpy's C parser -- several times faster than
+    line by line, which matters when 1000+ curves are plotted.  None when
+    that does not hold (then :func:`_slow_rows` reads them)."""
+    if not lines:
+        return None
+    if "," in lines[0] or "," in lines[-1]:       # comma-separated (a stray comma: slow path)
+        lines = [line.replace(",", " ") for line in lines]
+    try:
+        data = np.loadtxt(lines, dtype=float, ndmin=2, comments=None)
+    except ValueError:
+        return None
+    if data.shape[1] < 2:
+        return None
+    if data.shape[1] >= 3:
+        return np.ascontiguousarray(data[:, :3])
+    return np.column_stack([data, np.full(len(data), np.nan)])
+
+
+def _slow_rows(lines: list[str]) -> np.ndarray | None:
+    rows: list[list[float]] = []
+    for line in lines:
+        try:
+            values = [float(v) for v in line.replace(",", " ").split()]
+        except ValueError:
+            continue
+        if len(values) >= 2:
+            rows.append(values[:3] if len(values) >= 3 else values[:2] + [np.nan])
+    return np.array(rows, dtype=float) if rows else None
 
 
 def common_name(names: list[str]) -> str:
